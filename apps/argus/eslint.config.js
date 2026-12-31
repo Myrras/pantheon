@@ -1,1 +1,1 @@
-export { default } from "@myrras/rust-base-config/eslint";
+export { default } from "@pantheon/config/eslint";

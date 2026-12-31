@@ -1,4 +1,4 @@
 {
-  "extends": "@myrras/rust-base-config/tsconfig.node.json",
+  "extends": "@pantheon/config/tsconfig.node.json",
   "include": ["vite.config.ts"]
 }

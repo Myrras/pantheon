@@ -1,0 +1,30 @@
+# Monthly. Minor and patch updates in one PR per ecosystem; majors one by one.
+# They release nothing themselves: they ship with an app's next release.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/apps/*"]
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    labels: ["no-release", "dependencies"]
+    groups:
+      cargo:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    labels: ["no-release", "dependencies"]
+    groups:
+      npm:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    labels: ["no-release", "dependencies"]
+    groups:
+      github-actions:
+        patterns: ["*"]

@@ -1,0 +1,85 @@
+# Nightly tests against real things: database servers, SSH, WSL, the GitHub API.
+# Settings per app: `integration` in ci/apps.json.
+name: Integration tests
+
+on:
+  schedule:
+    - cron: "0 3 * * *" # 03:00 UTC daily
+  workflow_dispatch:
+    inputs:
+      app:
+        description: One app; empty for all.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          matrix=$(python3 ci/scripts/monorepo.py integration "$APP")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  integration:
+    name: ${{ matrix.app }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install apt packages
+        if: matrix.apt != ''
+        env:
+          PACKAGES: ${{ matrix.apt }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          sudo apt-get update
+          sudo apt-get install -y "${packages[@]}"
+      - name: Set up WSL
+        if: matrix.wslDistro != ''
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: ${{ matrix.wslDistro }}
+          additional-packages: ${{ matrix.wslPackages }}
+      - if: matrix.env != ''
+        env:
+          EXTRA_ENV: ${{ matrix.env }}
+        run: printf '%s\n' "$EXTRA_ENV" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/${{ matrix.app }}
+          key: integration-${{ matrix.app }}
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Run integration tests
+        working-directory: apps/${{ matrix.app }}
+        env:
+          # Only Argus talks to a real API.
+          INTEGRATION_TOKEN: ${{ matrix.app == 'argus' && secrets.INTEGRATION_TOKEN || '' }}
+        run: |
+          mkdir -p dist # tauri::generate_context! needs it
+          just test-integration

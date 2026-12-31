@@ -1,0 +1,41 @@
+# Every release label needs a changelog entry and the other way round
+# (ci/scripts/monorepo.py check-pr). Required check: release-label.
+# Reads the labels through the API after a short wait, so every run of a burst of
+# label events reaches the same result. No concurrency group, so none is cancelled.
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  release-label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Labels and changelogs fit together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          sleep 15
+          labels=
+          for retry in 0 5 10; do
+            sleep "$retry"
+            labels=$(gh pr view "$PR" --json labels --jq '[.labels[].name]') && break
+          done
+          if [ -z "$labels" ]; then
+            echo "::error::Could not read the labels of PR #$PR."
+            exit 1
+          fi
+          echo "labels: $labels"
+          python3 ci/scripts/monorepo.py check-pr "$BASE" "$labels"

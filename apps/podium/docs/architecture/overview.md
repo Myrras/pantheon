@@ -9,8 +9,7 @@ IPC adapter. `src/` is the React app (presentation only).
 ```
 podium/
 ├─ Cargo.toml                  # [workspace]; [workspace.package] version is the source of truth
-├─ justfile                    # dev/build/check/test-core/test-integration/format/version recipes; imports shared common.just
-├─ .github/workflows/          # thin callers of Myrras/rust-base@v2 (ci, pr-checks, build, integration)
+├─ justfile                    # dev/build/check/test-core/test-integration/format/version recipes; imports ../../ci/common.just
 ├─ crates/podium-core/src/
 │  ├─ orchestrator.rs          # Orchestrator — THE public entry point (all mutation goes through it)
 │  ├─ orchestrator/            # its job methods: jobs.rs, dispatch.rs (gives a job its agent), office.rs (agents of jobs without a project), delivery.rs (types messages), lifecycle.rs (keeps the agent on its job), overlap.rs (agents in the same files, job_list / job_handover), intake.rs (Slack/Teams messages become jobs), trust.rs (whose requests start by themselves), outbox.rs (writes back to a colleague), routines.rs (runs of routines), chosen_tools.rs (jobs with chosen tools)

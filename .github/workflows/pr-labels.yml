@@ -1,0 +1,35 @@
+# Keeps the `app:<name>` labels of a PR equal to the apps it changes.
+# pull_request_target, so it can write labels; it never checks out the PR's code.
+name: PR labels
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: pr-labels-${{ github.event.pull_request.number }}
+
+jobs:
+  app-labels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # Only labels that exist: a PR must not be able to make new ones.
+          known=$(gh label list --limit 200 --search app: --json name --jq '.[].name | select(startswith("app:"))' | sort)
+          files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[].filename')
+          want=$(sed -nE 's#^apps/([^/]+)/.*#app:\1#p' <<< "$files" | sort -u | comm -12 - <(printf '%s\n' "$known"))
+          have=$(gh pr view "$PR" --json labels --jq '.labels[].name | select(startswith("app:"))' | sort)
+          while IFS= read -r label; do
+            [ -z "$label" ] || gh pr edit "$PR" --add-label "$label"
+          done < <(comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$have"))
+          while IFS= read -r label; do
+            [ -z "$label" ] || gh pr edit "$PR" --remove-label "$label"
+          done < <(comm -13 <(printf '%s\n' "$want") <(printf '%s\n' "$have"))

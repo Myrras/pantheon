@@ -1,0 +1,28 @@
+{
+  "podium": {
+    "title": "Podium",
+    "windowsTests": "-p podium-core",
+    "integration": {
+      "runner": "windows-latest",
+      "wslDistro": "Ubuntu-24.04",
+      "wslPackages": "git procps",
+      "env": "PODIUM_TEST_WSL_DISTRO=Ubuntu-24.04"
+    }
+  },
+  "selene": {
+    "title": "Selene",
+    "windowsTests": "-p selene-core",
+    "extraRecipe": "drivers-check",
+    "integration": { "apt": "libdbus-1-dev pkg-config" }
+  },
+  "argus": {
+    "title": "Argus",
+    "windowsTests": "-p argus-core",
+    "integration": { "apt": "libdbus-1-dev pkg-config" }
+  },
+  "iris": {
+    "title": "Iris",
+    "windowsTests": "-p iris-core",
+    "integration": { "apt": "libdbus-1-dev pkg-config" }
+  }
+}

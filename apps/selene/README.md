@@ -14,7 +14,7 @@ Copies of v1.5.0 and older are reported as "damaged"; run `xattr -cr /Applicatio
 
 ## Quick start
 
-Prereqs: Rust (stable), Node 20+, pnpm, [`just`](https://github.com/casey/just), and a clone of `Myrras/rust-base` symlinked as `~/.rust-base` (provides the shared recipes such as `just dev`, `just build`, `just ci`, and the version scripts; see `just --list`).
+Prereqs: Rust (stable), Node 20+, pnpm, and [`just`](https://github.com/casey/just). Run the commands in `apps/selene`.
 
 ```sh
 pnpm install

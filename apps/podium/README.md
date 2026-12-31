@@ -540,8 +540,8 @@ just ci       # rustfmt, clippy, tests, prettier, eslint, Vitest, build (shared 
 `just dev` can run beside an installed Podium: it keeps its own data and starts no routines and no
 Slack/Teams checks by itself.
 
-`just dev`, `just build`, `just ci` and the other dev recipes (`just --list`) come from the shared rust-base repo: symlink a clone of
-`Myrras/rust-base` as `~/.rust-base`.
+Run them in `apps/podium`, after one `pnpm install` in the repo root. Most recipes are shared by all apps
+(`ci/common.just`).
 
 ## Configuring a project
 

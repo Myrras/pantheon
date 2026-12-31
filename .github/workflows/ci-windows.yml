@@ -1,0 +1,49 @@
+# Windows checks on a PR with the `windows` label: when the label is added and on
+# every new commit while it is there. Not required; main always runs Windows.
+name: CI Windows
+
+on:
+  pull_request:
+    types: [synchronize, reopened, labeled]
+
+concurrency:
+  # A label run gets its own group, so adding other labels cancels nothing.
+  group: ci-windows-${{ github.ref }}${{ github.event.action == 'labeled' && format('-run-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: >-
+      (github.event.action == 'labeled' && github.event.label.name == 'windows')
+      || (github.event.action != 'labeled'
+          && contains(github.event.pull_request.labels.*.name, 'windows'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: echo "matrix=$(python3 ci/scripts/monorepo.py plan "$BASE")" >> "$GITHUB_OUTPUT"
+
+  app:
+    name: ${{ matrix.app }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/app-ci.yml
+    with:
+      app: ${{ matrix.app }}
+      windows-tests: ${{ matrix.windowsTests }}
+      only-windows: true

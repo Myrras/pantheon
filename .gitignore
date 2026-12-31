@@ -1,0 +1,8 @@
+node_modules
+.DS_Store
+*.log
+.idea
+# Agent worktrees
+.claude/worktrees
+.podium
+__pycache__

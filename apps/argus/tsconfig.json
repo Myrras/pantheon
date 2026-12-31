@@ -1,5 +1,5 @@
 {
-  "extends": "@myrras/rust-base-config/tsconfig.json",
+  "extends": "@pantheon/config/tsconfig.json",
   "include": ["src"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

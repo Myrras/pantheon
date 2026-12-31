@@ -1,70 +1,6 @@
 # CLAUDE.md — Iris
 
-<!-- rust-base:start -->
-<!-- Synced from rust-base. Do not edit this block here; change it in rust-base. -->
-## Shared CI and recipes (rust-base)
-
-CI, release and installer builds come from
-<https://github.com/Myrras/rust-base>. `.github/workflows/` holds thin
-callers (`ci.yml`, `ci-windows.yml`, `pr-checks.yml`, `build.yml`,
-`integration.yml`) of its
-reusable workflows, pinned `@v2`. The callers and the shared config files
-(`.gitattributes`, `.editorconfig`, `rust-toolchain.toml`, `.prettierrc.json`,
-`.prettierignore`, `eslint.config.js`, `tsconfig*.json`,
-`.github/dependabot.yml`) are synced from rust-base: **change them there**,
-not here. Behaviour is documented in the rust-base README.
-
-App-specific CI settings (runner, Windows test scope, extra recipe, release
-title prefix, integration packages and env) live in `.github/rust-base.json`.
-That file is owned by this repo.
-
-Dependabot runs monthly with minor/patch grouped (Cargo and npm); PRs carry
-`release:patch`. Majors of app-specific dependencies come as separate PRs. Shared-stack majors
-(React, Tauri, Vite, ESLint, ...) are ignored here: rust-base decides them.
-
-- **Required checks on `main`:** `ci / ci-ok`, `pr-checks / Changelog entry`,
-  `pr-checks / Release label`. Don't require `ci / frontend`, `ci / rust`,
-  `ci / windows` or any `ci-windows` check. The labels `release:patch`, `release:minor`, `release:major`,
-  `no-release` and `windows` must exist.
-- **Release labels:** every PR carries exactly one of `release:patch`,
-  `release:minor` or `release:major`, enforced by `pr-checks.yml`. Use
-  `no-release` for CI, config or docs-only PRs. Merging to `main` releases:
-  the version is the latest `v*` tag bumped by the highest label across the PRs
-  merged since. Never bump the version or create a tag by hand; `just version`
-  is for emergencies only.
-- **Changelog gate:** every PR adds an entry under `## [Unreleased]` in
-  `CHANGELOG.md` (user-facing changes only, _Keep a Changelog_). `pr-checks.yml`
-  fails unless the PR touches `CHANGELOG.md` and that section holds at least one
-  `- ` entry. The heading must stay exactly `## [Unreleased]`. `no-release` PRs
-  need no entry.
-- **`packageManager`:** don't add one to `package.json`. The shared workflows
-  set pnpm 10; a second version fails setup.
-- **Shared recipes** (`dev`, `dev-signed`, `build`, `build-signed`,
-  `install-signed`, `check`, `test-core`, `format`, `version`, `version-check`,
-  `rust`, `frontend`, `ci`, `sweep`) come from `ci/common.just` in rust-base.
-  The justfile imports it with `import? '~/.rust-base/ci/common.just'`; link
-  your clone with `ln -s /path/to/rust-base ~/.rust-base`. Don't redefine those
-  names (just rejects duplicates) and never add `set allow-duplicate-recipes`:
-  change the shared recipe in rust-base instead. Recipes that CI calls
-  (`test-integration`) must not depend on shared recipes: in CI the optional
-  import resolves to nothing.
-
-### When to add the `windows` label
-
-Windows CI runs on pushes to `main`, where it gates the release, and on PRs
-that carry the `windows` label: `ci-windows.yml` runs it when the label is
-added and on every new commit while it is there. On a PR it is not a required
-check, so wait for `ci-windows / windows` before merging. Add `windows` to a PR
-when it:
-
-- touches `cfg(windows)`, `cfg(unix)` or `target_os` code, or platform-specific modules
-- changes file paths, path separators, drive letters or case sensitivity; process spawning, PTY or shell quoting; environment variables; WSL
-- changes the Windows settings in `tauri.conf.json` (bundle, NSIS) or installer scripts
-- adds or upgrades a dependency with platform-specific code (`tauri`, `windows-rs`, `portable-pty`, …) or bumps the Rust toolchain
-- fixes a Windows bug
-
-Skip it for frontend-only, docs-only and purely cross-platform logic changes. If unsure, add it: `main` runs Windows after the merge anyway, and a failure there blocks the release.
-<!-- rust-base:end -->
+Rules for CI, labels, releases and the shared recipes are in the root [CLAUDE.md](../../CLAUDE.md).
 
 ### Windows-sensitive spots in Iris
 
@@ -92,23 +28,6 @@ Guidance for AI agents (and humans) working in this repository.
 Iris is a cross-platform **desktop remote file manager over SSH** (in the spirit
 of Forklift), built in **Rust + Tauri 2 + React + TypeScript + Vite**.
 macOS-first; Windows kept in mind.
-
-> Public on GitHub: https://github.com/Myrras/Iris.
-
-## Boilerplate (shared skeleton)
-
-Iris's shared skeleton — the Cargo workspace shape (a `*-core` crate with zero
-Tauri dependency + a thin `src-tauri` IPC layer + a presentation-only React
-frontend), the `justfile`, CI (shared via rust-base), the shared config
-files, the design tokens, and the layering/IPC conventions — comes from a
-shared skeleton, rust-base:
-
-- **Repo:** <https://github.com/Myrras/rust-base>. It is the **upstream** source of
-  truth for the skeleton; Iris carries its domain (SSH connections, remote file
-  browsing, transfers) on top.
-- **Rule:** when a change here touches the **shared skeleton or conventions**
-  (not Iris-specific domain code), also open a **PR against rust-base**
-  so it stays current. App-specific code does not flow back.
 
 ## Status — v0.1
 
@@ -1248,14 +1167,9 @@ just version 0.2.0  # bump + sync version across all manifests (emergencies only
 just version-check  # verify versions are in sync
 ```
 
-Shared recipes come from `~/.rust-base/ci/common.just` (see the block above);
-don't redefine those names. App name and core crate are derived (`productName`,
-the one `*-core` package). Only `default`, `icons` and `test-integration` live in
-the justfile. `test-integration` must not depend on shared recipes: in CI the
-import resolves to nothing.
-
-`.github/rust-base.json` sets Windows tests to `-p iris-core` and installs
-`libdbus-1-dev pkg-config` for `integration.yml` (keyring's Linux backend).
+Shared recipes come from `ci/common.just` in the repo root; don't redefine those names.
+CI settings are in `ci/apps.json`: Windows tests `-p iris-core`, and
+`libdbus-1-dev pkg-config` for the nightly tests (keyring's Linux backend).
 
 ### macOS keychain prompt during development
 
@@ -1274,8 +1188,8 @@ never sticks. Release builds signed with a stable identity don't have this.
   from `security find-identity -v -p codesigning`:
   `{"$schema": "https://schema.tauri.app/config/2", "bundle": {"macOS": {"signingIdentity": "<identity name>"}}}`.
   The recipes stop with a hint if it is missing.
-- The justfile exports `CARGO_TARGET_DIR` as the main checkout's `target/`, so
-  git worktrees share one build cache. CI doesn't use `just` and keeps `./target`.
+- `ci/common.just` sets `CARGO_TARGET_DIR` to the main checkout's
+  `apps/iris/target/`, so git worktrees share one build cache.
 
 ## Conventions
 
@@ -1300,45 +1214,4 @@ never sticks. Release builds signed with a stable identity don't have this.
   `tauri.conf.json` and `package.json` (`just version-check` detects drift).
 - **`CHANGELOG.md`** follows _Keep a Changelog_ and lists **only functional
   (user-facing) changes**.
-- **Releasing is automatic: every merge to `main` is a release.** The `release` job in `ci.yml` runs after `ci` on each push to `main`
-  (its own non-cancelling `release` concurrency group; the workflow never
-  cancels runs on `main`, so no merge is left without a version). It checks out
-  `main` itself, not the pushed sha, so a queued second run sees the first
-  one's bump; an empty `## [Unreleased]` means already released, and it exits.
-  Otherwise the version is the latest `v*` tag bumped by
-  the shared `next-version.sh` — the merged PR's label (`release:major` wins; patch for a
-  push without a PR); with no `v*` tag yet, the first
-  release ships the `Cargo.toml` version as-is. It renames `## [Unreleased]` to
-  `## [X.Y.Z] - date` (shared `changelog.sh release`), runs
-  `sync-version.sh --set` and `cargo update --workspace` (Cargo.lock), commits
-  `Release vX.Y.Z [skip ci]` to `main` as `github-actions[bot]`, pushes it with
-  the annotated tag `vX.Y.Z` (`--atomic`), creates the GitHub Release with the
-  section as notes, and dispatches `build.yml` on the tag.
-- **Bundle build** (`build.yml`, shared): a matrix over macOS and
-  Windows, each building natively. macOS packages the `.app` + APFS `.dmg`
-  (shared `make-dmg.sh`); Windows the NSIS `.exe`. Runs on
-  `workflow_dispatch` only; on a tag ref (the release job's dispatch) it
-  attaches the installers to that tag's GitHub Release. There is deliberately
-  **no tag trigger**: a deploy-key push fires workflows, and GitHub's docs don't
-  say whether `[skip ci]` on the release commit also covers the tag in the same
-  push, so the explicit dispatch is the one build per release. A hand-pushed
-  tag builds with `gh workflow run build.yml --ref vX.Y.Z`.
-- **Protected `main`** (optional, one-off setup per repo): the release job must
-  push to `main`, which a ruleset requiring PRs would block (`GH013`); GitHub
-  refuses the Actions app as a bypass actor on a user-owned repo (an org-owned repo can add the Actions app as a bypass actor instead), so
-  `GITHUB_TOKEN` cannot get through. Create the labels `release:patch`, `release:minor`, `release:major` and `no-release`,
-  then add a **deploy key with write access** and its private half as the
-  secret **`RELEASE_DEPLOY_KEY`**:
-  `ssh-keygen -t ed25519 -N '' -C release -f release_key`,
-  `gh repo deploy-key add release_key.pub --allow-write --title 'CI release'`,
-  `gh secret set RELEASE_DEPLOY_KEY < release_key`, delete both key files, and
-  add **DeployKey** to the `main` ruleset's bypass list. The release job checks
-  out with that key, so its push goes over SSH and through the bypass. Without
-  the secret, `ssh-key` is empty and `actions/checkout` falls back to
-  `GITHUB_TOKEN` over HTTPS: fine for an unprotected `main`; the job's first
-  step then logs a `::warning::` with these setup commands rather than failing.
-  A deploy-key push triggers workflows (a `GITHUB_TOKEN` push does not), hence
-  `[skip ci]` on the release commit. Rotating the key = new deploy key +
-  `gh secret set RELEASE_DEPLOY_KEY`, then delete the old key.
-- **Never bump the version or create a tag by hand**; `just version` is for
-  emergencies only.
+- **CI and releases:** see the root CLAUDE.md.
