@@ -652,7 +652,7 @@ export function SettingsModal({
             />
             <SettingToggle
               label="Auto-connect opened files by name"
-              help="When you open a SQL file, connect it to the saved connection whose name appears in the file name (e.g. pr02db02b_shared_01.sql → pr02db02b)."
+              help="When you open a SQL file, connect it to the saved connection whose name appears in the file name (e.g. sample01b_shared_01.sql → sample01b)."
               value={s.query.autoConnectFromFile}
               onChange={(v) => setSection("query", { autoConnectFromFile: v })}
             />

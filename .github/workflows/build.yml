@@ -48,6 +48,7 @@ jobs:
         with:
           workspaces: apps/${{ inputs.app }}
           key: ${{ inputs.app }}
+          save-if: false # a tag's cache is of no use to other runs
       - run: pnpm install --frozen-lockfile --filter "{.}..."
       - name: Build (macOS)
         if: runner.os == 'macOS'

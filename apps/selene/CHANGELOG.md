@@ -576,8 +576,8 @@ packaging, signed releases) is tracked on the roadmap.
   without a WHERE clause, DROP, TRUNCATE, …) and a per-connection read-only mode
   that blocks non-SELECT statements.
 - Opening a SQL file auto-connects its tab to the saved connection whose name
-  appears in the file name (e.g. `pr02db02b_shared_01.sql` connects to
-  `pr02db02b`). Matching is case-insensitive and token-bounded, and the most
+  appears in the file name (e.g. `sample01b_shared_01.sql` connects to
+  `sample01b`). Matching is case-insensitive and token-bounded, and the most
   specific name wins when several match; a tab that is already connected is never
   overridden. Can be turned off via Settings → Query behaviour → "Auto-connect
   opened files by name".
