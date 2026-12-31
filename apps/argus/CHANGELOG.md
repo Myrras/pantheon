@@ -11,6 +11,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-31
+
 ### Fixed
 
 - The gh account chosen in Settings → Accounts is used again when `gh` on the
