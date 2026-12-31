@@ -2,6 +2,7 @@
 # Manage the `## [Unreleased]` section of CHANGELOG.md.
 #
 #   changelog.sh unreleased              print its body; exit 1 if it has no `- ` entry
+#   changelog.sh notes X.Y.Z             print the body of a released version
 #   changelog.sh release X.Y.Z DATE      rename it to `## [X.Y.Z] - DATE` and add a
 #                                        fresh empty `## [Unreleased]` above it
 #
@@ -23,15 +24,23 @@ require_heading() {
     || { echo "changelog: no '$HEADING' heading in $FILE; add it (Keep a Changelog format)" >&2; exit 2; }
 }
 
+# Lines after the heading that starts with $1, up to the next `## ` heading, outer
+# blank lines trimmed.
+body_of() {
+  awk -v h="$1" '
+    index($0, h) == 1 { on = 1; next }
+    on && /^## / { exit }
+    on { print }
+  ' "$FILE" | awk 'NF { started = 1 } started' | perl -0pe 's/\s+\z/\n/'
+}
+
 case "${1:-}" in
+  notes)
+    body_of "## [${2:?version}]"
+    ;;
   unreleased)
     require_heading
-    # Body = lines after the heading up to the next `## ` heading, outer blank lines trimmed.
-    body=$(awk -v h="$HEADING" '
-      $0 == h { on = 1; next }
-      on && /^## / { exit }
-      on { print }
-    ' "$FILE" | awk 'NF { started = 1 } started' | perl -0pe 's/\s+\z/\n/')
+    body=$(body_of "$HEADING")
     if ! grep -q '^- ' <<< "$body"; then
       echo "changelog: '$HEADING' in $FILE has no entries" >&2
       exit 1
@@ -49,7 +58,7 @@ case "${1:-}" in
     ' "$FILE"
     ;;
   *)
-    echo "usage: changelog.sh unreleased | release X.Y.Z YYYY-MM-DD" >&2
+    echo "usage: changelog.sh unreleased | notes X.Y.Z | release X.Y.Z YYYY-MM-DD" >&2
     exit 2
     ;;
 esac

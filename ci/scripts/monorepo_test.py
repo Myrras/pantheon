@@ -30,6 +30,7 @@ class PrErrors(unittest.TestCase):
 
     def test_no_release(self):
         self.assertEqual(m.pr_errors(["no-release"], []), [])
+        self.assertEqual(len(m.pr_errors(["no-release"], ["podium"])), 1)
         self.assertEqual(len(m.pr_errors(["no-release", "argus:patch"], ["argus"])), 1)
         self.assertEqual(len(m.pr_errors(["app:argus"], [])), 1)
 

@@ -2,13 +2,13 @@
  * Match an opened file to a saved connection by name.
  *
  * Selene auto-connects a freshly opened `.sql` file to the connection whose name
- * appears in the file name — e.g. opening `pr02db02b_shared_01.sql` connects to a
- * connection named `pr02db02b`. The match is:
+ * appears in the file name — e.g. opening `sample01b_shared_01.sql` connects to a
+ * connection named `sample01b`. The match is:
  *
- *  - **case-insensitive** — `PR02DB02B_x.sql` matches a `pr02db02b` connection;
+ *  - **case-insensitive** — `SAMPLE01B_x.sql` matches a `sample01b` connection;
  *  - **token-bounded** — the connection name must sit on non-alphanumeric
- *    boundaries (or a string edge), so `pr02db02b` matches inside
- *    `pr02db02b_shared` but a shorter, *different* server `pr02db02` does **not**
+ *    boundaries (or a string edge), so `sample01b` matches inside
+ *    `sample01b_shared` but a shorter, *different* server `sample01` does **not**
  *    (the following `b` is alphanumeric, so that occurrence isn't a real token).
  *    This keeps a short connection name from matching as an accidental substring
  *    of a longer, unrelated identifier;

@@ -55,6 +55,10 @@ before=$(cat "$CHANGELOG")
 err=$("$script" unreleased 2>&1 >/dev/null || true)
 grep -qF "no '## [Unreleased]' heading" <<< "$err" || fail "missing heading should name the heading"
 
+# notes: only the body of that version, and 1.0.1 is not 1.0.10.
+printf '## [Unreleased]\n\n## [1.0.10] - 2026-01-03\n\n- Ten\n\n## [1.0.1] - 2026-01-02\n\n### Fixed\n\n- One\n\n## [1.0.0]\n\n- Zero\n' > "$CHANGELOG"
+[ "$("$script" notes 1.0.1)" = $'### Fixed\n\n- One' ] || fail "notes should print the body of 1.0.1 only"
+
 # Missing file: exit 2 for both subcommands, with a message naming the file.
 rm "$CHANGELOG"
 [ "$(exit_code "$script" unreleased)" = 2 ] || fail "missing file should exit 2 (unreleased)"

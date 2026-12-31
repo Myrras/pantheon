@@ -75,6 +75,11 @@ def pr_errors(labels, with_entry):
     if "no-release" in labels:
         if labelled:
             return [f"no-release doesn't go with a release label ({', '.join(labelled)})."]
+        if with_entry:
+            return [
+                "no-release doesn't go with a new changelog entry: the next merge would "
+                f"release it ({', '.join(with_entry)})."
+            ]
         return []
     if not labelled and not with_entry:
         return [

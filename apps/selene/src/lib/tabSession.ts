@@ -147,8 +147,8 @@ export async function connectTabToConnection(
 
 /**
  * After a file tab opens, connect it to the connection whose name appears in the
- * file name — e.g. opening `pr02db02b_shared_01.sql` connects to a connection
- * named `pr02db02b` (see {@link matchConnectionForFile} for the rules).
+ * file name — e.g. opening `sample01b_shared_01.sql` connects to a connection
+ * named `sample01b` (see {@link matchConnectionForFile} for the rules).
  *
  * Best-effort and silent on the no-op paths: it does nothing when the feature is
  * disabled, the tab has no backing file, the tab is *already* connected (an

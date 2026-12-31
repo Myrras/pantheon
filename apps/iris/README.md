@@ -47,7 +47,3 @@ just build          # production desktop bundle
 ## Releases
 
 See the [root README](../../README.md#releases).
-
-## License
-
-No license file is included — add one before publishing.

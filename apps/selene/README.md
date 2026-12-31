@@ -14,7 +14,7 @@ Copies of v1.5.0 and older are reported as "damaged"; run `xattr -cr /Applicatio
 
 ## Quick start
 
-Prereqs: Rust (stable), Node 20+, pnpm, and [`just`](https://github.com/casey/just). Run the commands in `apps/selene`.
+Prereqs: Rust (stable), Node 22, pnpm 10, and [`just`](https://github.com/casey/just). Run the commands in `apps/selene`.
 
 ```sh
 pnpm install
