@@ -1,4 +1,5 @@
 # Monthly. Minor and patch updates in one PR per ecosystem; majors one by one.
+# Security updates come right away, also in one PR per ecosystem.
 # They release nothing themselves: they ship with an app's next release.
 version: 2
 updates:
@@ -11,6 +12,9 @@ updates:
     groups:
       cargo:
         update-types: ["minor", "patch"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -20,6 +24,9 @@ updates:
     groups:
       npm:
         update-types: ["minor", "patch"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
