@@ -52,9 +52,9 @@ jobs:
       - name: Install apt packages
         if: matrix.apt != ''
         env:
-          PACKAGES: ${{ matrix.apt }}
+          APT: ${{ matrix.apt }}
         run: |
-          read -r -a packages <<< "$PACKAGES"
+          read -r -a packages <<< "$APT"
           sudo apt-get update
           sudo apt-get install -y "${packages[@]}"
       - name: Set up WSL
