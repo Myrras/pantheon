@@ -37,7 +37,7 @@ reqwest = { version = "0.13.3", default-features = false, features = ["blocking"
 # OS keychain for the GitLab token (never in a Podium file).
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 # Measuring a pasted image; already a dependency of `src-tauri` for terminal bytes.
-base64 = "0.22"
+base64 = "0.23"
 # `canonicalize` without Windows' `\\?\` verbatim prefix, which
 # `CreateProcessW`'s `lpCurrentDirectory` (portable-pty's `CommandBuilder::cwd`)
 # rejects with `ERROR_ACCESS_DENIED`. A plain passthrough on other platforms.
