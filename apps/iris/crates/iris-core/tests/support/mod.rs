@@ -534,13 +534,13 @@ impl russh::server::Handler for SshHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        key: russh::server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         let allowed = self
             .shared
             .authorized_key
             .as_ref()
-            .is_some_and(|k| k.key_data() == public_key.key_data());
+            .is_some_and(|k| k.key_data() == key.public_key.key_data());
         Ok(if user == USER && allowed {
             Auth::Accept
         } else {

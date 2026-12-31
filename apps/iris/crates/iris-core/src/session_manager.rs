@@ -227,6 +227,7 @@ impl SessionManager {
     /// Install the connection a reconnect run opened. Hands it back when the
     /// run is no longer current (cancelled, superseded, or the session was
     /// disconnected meanwhile), so the caller can close it.
+    #[allow(clippy::result_large_err)] // the `Err` is the connection itself, handed back once
     pub fn finish_reconnect(
         &self,
         session_id: SessionId,

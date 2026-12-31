@@ -10,6 +10,14 @@ when it merges.
 
 ## [Unreleased]
 
+### Security
+
+- Updated the libraries behind the MCP server and its connections, which had known vulnerabilities.
+
+### Fixed
+
+- An answer you gave just as an agent started to wait for it reached the agent as a separate message.
+
 ## [3.8.0] - 2026-12-31
 
 ### Added

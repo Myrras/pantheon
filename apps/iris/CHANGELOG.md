@@ -11,6 +11,10 @@ when it merges.
 
 ## [Unreleased]
 
+### Security
+
+- Updated the SSH library, which had known vulnerabilities.
+
 ## [1.2.1] - 2026-12-23
 
 ### Fixed
