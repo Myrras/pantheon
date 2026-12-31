@@ -1,0 +1,730 @@
+{
+  "enums": {
+    "AccountState.kind": [
+      "loggedIn",
+      "notLoggedIn",
+      "error",
+      "cliMissing"
+    ],
+    "AiRunStatus": [
+      "notStarted",
+      "running",
+      "done",
+      "failed"
+    ],
+    "CloneState": [
+      "notSet",
+      "found",
+      "missing",
+      "notRepository"
+    ],
+    "DiffKind": [
+      "same",
+      "changed",
+      "removed",
+      "added"
+    ],
+    "DraftStage": [
+      "reading",
+      "starting",
+      "thinking",
+      "writing",
+      "validating",
+      "repairing"
+    ],
+    "FileStatus": [
+      "added",
+      "modified",
+      "removed",
+      "renamed"
+    ],
+    "LineChange.kind": [
+      "modified",
+      "deleted",
+      "fileGone",
+      "renamed"
+    ],
+    "LineStatus.kind": [
+      "located",
+      "deleted",
+      "fileGone",
+      "unlocated",
+      "notCode"
+    ],
+    "MyReviewState": [
+      "awaitingReview",
+      "reviewStarted",
+      "requestedChanges",
+      "commented",
+      "approved",
+      "notReviewer"
+    ],
+    "OutsideDiff": [
+      "none",
+      "native",
+      "fallback"
+    ],
+    "PostErrorKind": [
+      "notFound",
+      "invalidInput",
+      "githubUnavailable",
+      "gitlabNotConfigured",
+      "glabMissing",
+      "gitlabAuth",
+      "provider",
+      "store",
+      "io",
+      "postRejected",
+      "lineNotInDiff",
+      "headMoved",
+      "unsupported"
+    ],
+    "ProviderId": [
+      "github",
+      "gitlab"
+    ],
+    "RepeatReason": [
+      "agentMarked",
+      "similar"
+    ],
+    "ReviewLanguage.kind": [
+      "auto",
+      "english",
+      "dutch",
+      "other"
+    ],
+    "ReviewSkillChoice.kind": [
+      "auto",
+      "none",
+      "skill"
+    ],
+    "ReviewState": [
+      "open",
+      "merged",
+      "closed"
+    ],
+    "ReviewStatus": [
+      "needsReview",
+      "needsReReview",
+      "waitingOnAuthor",
+      "closedWithoutApproval",
+      "approved"
+    ],
+    "ReviewVerdict": [
+      "approve",
+      "requestChanges",
+      "comment"
+    ],
+    "RoundReason": [
+      "newCommits",
+      "authorReplied",
+      "reRequested"
+    ],
+    "ScriptDraftStatus": [
+      "idle",
+      "running",
+      "failed",
+      "cancelled"
+    ],
+    "ScriptStatus": [
+      "ok",
+      "failed",
+      "timedOut",
+      "skipped",
+      "notFound",
+      "notExecutable"
+    ],
+    "Severity": [
+      "high",
+      "medium",
+      "low"
+    ],
+    "Side": [
+      "old",
+      "new"
+    ],
+    "SkillSource": [
+      "user",
+      "plugin",
+      "project"
+    ],
+    "SnapshotSource": [
+      "file",
+      "diffHunk"
+    ],
+    "TimelineEvent.kind": [
+      "note",
+      "commit",
+      "resolved",
+      "unresolved"
+    ],
+    "VerdictLabel": [
+      "addressed",
+      "partly",
+      "untouched"
+    ]
+  },
+  "structs": {
+    "Account": [
+      "account",
+      "accounts",
+      "active",
+      "enabled",
+      "host",
+      "key",
+      "loginCommand",
+      "provider",
+      "scheme",
+      "state",
+      "state.kind",
+      "state.message",
+      "user"
+    ],
+    "AiRunState": [
+      "adapter",
+      "context",
+      "context.language",
+      "context.language.kind",
+      "context.language.name",
+      "context.notes",
+      "context.rulesFiles",
+      "context.skill",
+      "context.skill.name",
+      "context.skill.source",
+      "context.worktree",
+      "droppedDuplicates",
+      "droppedFindings",
+      "droppedVerdicts",
+      "enabled",
+      "error",
+      "finishedAt",
+      "lastDoneRound",
+      "queued",
+      "readOnlyGuaranteed",
+      "reviewId",
+      "round",
+      "skippedChecklist",
+      "startedAt",
+      "status"
+    ],
+    "CacheStats": [
+      "bytes",
+      "entries"
+    ],
+    "ChecklistItem": [
+      "checked",
+      "id",
+      "relatedTo",
+      "relatedTo[].findingId",
+      "relatedTo[].threadId",
+      "repeatOf",
+      "repeatOf.findingId",
+      "repeatOf.reason",
+      "repeatOf.threadId",
+      "reviewId",
+      "round",
+      "text"
+    ],
+    "CloneStatus": [
+      "configured",
+      "found",
+      "head",
+      "matchesReviewHead",
+      "path"
+    ],
+    "CloneSuggestion": [
+      "path",
+      "repo"
+    ],
+    "CommentableLines": [
+      "baseSha",
+      "headSha",
+      "hunks",
+      "hunks[].new",
+      "hunks[].old",
+      "outside",
+      "path",
+      "reviewId"
+    ],
+    "Finding": [
+      "body",
+      "dismissed",
+      "id",
+      "line",
+      "path",
+      "postedAt",
+      "postedUrl",
+      "relatedTo",
+      "relatedTo[].findingId",
+      "relatedTo[].threadId",
+      "repeatOf",
+      "repeatOf.findingId",
+      "repeatOf.reason",
+      "repeatOf.threadId",
+      "reviewId",
+      "round",
+      "severity",
+      "side",
+      "title"
+    ],
+    "FindingPostResult:failed": [
+      "findingId",
+      "kind",
+      "message",
+      "status"
+    ],
+    "FindingPostResult:posted": [
+      "findingId",
+      "postedAt",
+      "postedUrl",
+      "status"
+    ],
+    "GeneratedScript": [
+      "explanation",
+      "name",
+      "script",
+      "verdicts"
+    ],
+    "LineStatus:deleted": [
+      "kind",
+      "path",
+      "removedBy"
+    ],
+    "LineStatus:fileGone": [
+      "kind",
+      "path",
+      "removedBy"
+    ],
+    "LineStatus:located": [
+      "kind",
+      "line",
+      "moved",
+      "path",
+      "renamed",
+      "startLine",
+      "touched"
+    ],
+    "LineStatus:notCode": [
+      "kind"
+    ],
+    "LineStatus:unlocated": [
+      "kind",
+      "reason"
+    ],
+    "LocalFile": [
+      "absolutePath",
+      "cloneHead",
+      "exists",
+      "matchesReviewHead",
+      "path"
+    ],
+    "NewComment": [
+      "baseSha",
+      "body",
+      "headSha",
+      "line",
+      "path",
+      "side",
+      "startLine"
+    ],
+    "PostResult:failed": [
+      "kind",
+      "message",
+      "status"
+    ],
+    "PostResult:posted": [
+      "headSha",
+      "line",
+      "path",
+      "providerNoteId",
+      "providerThreadId",
+      "side",
+      "startLine",
+      "status",
+      "url"
+    ],
+    "PostedNote": [
+      "providerNoteId",
+      "providerThreadId",
+      "url"
+    ],
+    "RefreshReport": [
+      "changed",
+      "errors",
+      "errors[].host",
+      "errors[].message",
+      "errors[].provider",
+      "errors[].rateLimitedUntil",
+      "errors[].review",
+      "errors[].unavailable",
+      "refreshedAt"
+    ],
+    "RepoSetup": [
+      "clone",
+      "clonePath",
+      "host",
+      "key",
+      "openReviews",
+      "provider",
+      "repo",
+      "reviewLanguage",
+      "reviewLanguage.kind",
+      "reviewLanguage.name",
+      "reviewSkill",
+      "reviewSkill.kind",
+      "reviewSkill.name",
+      "reviewSkill.source"
+    ],
+    "ReviewFiles": [
+      "baseApproximate",
+      "baseSha",
+      "files",
+      "files[].additions",
+      "files[].binary",
+      "files[].contentSha",
+      "files[].deletions",
+      "files[].oldPath",
+      "files[].patch",
+      "files[].path",
+      "files[].status",
+      "files[].tooLarge",
+      "files[].viewed",
+      "headSha",
+      "reviewBaseSha",
+      "reviewId",
+      "sinceLastReview",
+      "truncated"
+    ],
+    "ReviewLanguage:auto": [
+      "kind"
+    ],
+    "ReviewLanguage:dutch": [
+      "kind"
+    ],
+    "ReviewLanguage:english": [
+      "kind"
+    ],
+    "ReviewLanguage:other": [
+      "kind",
+      "name"
+    ],
+    "ReviewRecord": [
+      "approvedAt",
+      "author",
+      "baseSha",
+      "draft",
+      "fetchedAt",
+      "headSha",
+      "host",
+      "id",
+      "lastReviewedAt",
+      "lastReviewedSha",
+      "listed",
+      "myReviewState",
+      "myReviewedAt",
+      "myReviewedSha",
+      "number",
+      "provider",
+      "repo",
+      "requested",
+      "rerequestedAt",
+      "round",
+      "roundReasons",
+      "state",
+      "status",
+      "title",
+      "untouchedThreads",
+      "updatedAt",
+      "url",
+      "viewer"
+    ],
+    "ReviewRefresh": [
+      "changed",
+      "review",
+      "review.approvedAt",
+      "review.author",
+      "review.baseSha",
+      "review.draft",
+      "review.fetchedAt",
+      "review.headSha",
+      "review.host",
+      "review.id",
+      "review.lastReviewedAt",
+      "review.lastReviewedSha",
+      "review.listed",
+      "review.myReviewState",
+      "review.myReviewedAt",
+      "review.myReviewedSha",
+      "review.number",
+      "review.provider",
+      "review.repo",
+      "review.requested",
+      "review.rerequestedAt",
+      "review.round",
+      "review.roundReasons",
+      "review.state",
+      "review.status",
+      "review.title",
+      "review.untouchedThreads",
+      "review.updatedAt",
+      "review.url",
+      "review.viewer"
+    ],
+    "ReviewSkillChoice:auto": [
+      "kind"
+    ],
+    "ReviewSkillChoice:none": [
+      "kind"
+    ],
+    "ReviewSkillChoice:skill": [
+      "kind",
+      "name",
+      "source"
+    ],
+    "ReviewSkillList": [
+      "autoPick",
+      "projectListed",
+      "skills",
+      "skills[].description",
+      "skills[].name",
+      "skills[].source"
+    ],
+    "ScriptDraft": [
+      "base",
+      "base.explanation",
+      "base.name",
+      "base.script",
+      "base.verdicts",
+      "createdAt",
+      "error",
+      "id",
+      "progress",
+      "progress.answerChars",
+      "progress.notice",
+      "progress.stage",
+      "progress.startedAt",
+      "progress.thinking",
+      "progress.thinkingCut",
+      "progress.thinkingTokens",
+      "progress.turn",
+      "revision",
+      "scriptId",
+      "status",
+      "title",
+      "turns",
+      "turns[].at",
+      "turns[].attachments",
+      "turns[].error",
+      "turns[].notes",
+      "turns[].prompt",
+      "turns[].result",
+      "turns[].result.explanation",
+      "turns[].result.name",
+      "turns[].result.script",
+      "turns[].result.verdicts",
+      "updatedAt",
+      "waiting"
+    ],
+    "ScriptDraftProgress": [
+      "answerChars",
+      "notice",
+      "stage",
+      "startedAt",
+      "thinking",
+      "thinkingCut",
+      "thinkingTokens",
+      "turn"
+    ],
+    "ScriptDraftProgressEvent": [
+      "draftId",
+      "progress",
+      "progress.answerChars",
+      "progress.notice",
+      "progress.stage",
+      "progress.startedAt",
+      "progress.thinking",
+      "progress.thinkingCut",
+      "progress.thinkingTokens",
+      "progress.turn"
+    ],
+    "ScriptGenerationStatus": [
+      "adapter",
+      "available",
+      "reason"
+    ],
+    "ScriptResult": [
+      "durationMs",
+      "exitCode",
+      "finishedAt",
+      "message",
+      "name",
+      "scriptId",
+      "status",
+      "stderr",
+      "stdout"
+    ],
+    "ScriptsDone": [
+      "results",
+      "results[].durationMs",
+      "results[].exitCode",
+      "results[].finishedAt",
+      "results[].message",
+      "results[].name",
+      "results[].scriptId",
+      "results[].status",
+      "results[].stderr",
+      "results[].stdout",
+      "reviewId"
+    ],
+    "Settings": [
+      "accounts",
+      "accounts.github:github.com",
+      "accounts.github:github.com.account",
+      "accounts.github:github.com.enabled",
+      "ai",
+      "ai.adapter",
+      "ai.args",
+      "ai.binary",
+      "ai.enabled",
+      "ai.reviewLanguage",
+      "ai.reviewLanguage.kind",
+      "cacheLimitMb",
+      "clonePaths",
+      "cloneSuggestIgnored",
+      "defaultEditor",
+      "editorOverrides",
+      "openWithRepository",
+      "pollIntervalSecs",
+      "reviewLanguages",
+      "reviewSkills",
+      "submitScripts",
+      "submitScripts[].args",
+      "submitScripts[].command",
+      "submitScripts[].defaultOn",
+      "submitScripts[].id",
+      "submitScripts[].name",
+      "submitScripts[].repos",
+      "submitScripts[].timeoutSecs",
+      "submitScripts[].verdicts"
+    ],
+    "StoredThread": [
+      "anchor",
+      "anchor.baseSha",
+      "anchor.currentLine",
+      "anchor.diffHunk",
+      "anchor.headSha",
+      "anchor.lineNew",
+      "anchor.lineOld",
+      "anchor.outsideDiff",
+      "anchor.pathNew",
+      "anchor.pathOld",
+      "anchor.side",
+      "anchor.startLine",
+      "anchor.startSha",
+      "author",
+      "createdAt",
+      "id",
+      "mine",
+      "notes",
+      "notes[].author",
+      "notes[].body",
+      "notes[].createdAt",
+      "notes[].id",
+      "notes[].system",
+      "outdated",
+      "resolvable",
+      "resolved",
+      "reviewId",
+      "startedByMe",
+      "threadId"
+    ],
+    "ThreadHistory": [
+      "diffLines",
+      "diffLines[].kind",
+      "diffLines[].now",
+      "diffLines[].now.anchored",
+      "diffLines[].now.line",
+      "diffLines[].now.text",
+      "diffLines[].then",
+      "diffLines[].then.anchored",
+      "diffLines[].then.line",
+      "diffLines[].then.text",
+      "headSha",
+      "nowSnapshot",
+      "nowSnapshot.anchorEnd",
+      "nowSnapshot.anchorStart",
+      "nowSnapshot.firstLine",
+      "nowSnapshot.lines",
+      "nowSnapshot.path",
+      "nowSnapshot.sha",
+      "nowSnapshot.source",
+      "outdated",
+      "reviewId",
+      "status",
+      "status.kind",
+      "status.line",
+      "status.moved",
+      "status.path",
+      "status.renamed",
+      "status.startLine",
+      "status.touched",
+      "thenSnapshot",
+      "thenSnapshot.anchorEnd",
+      "thenSnapshot.anchorStart",
+      "thenSnapshot.firstLine",
+      "thenSnapshot.lines",
+      "thenSnapshot.path",
+      "thenSnapshot.sha",
+      "thenSnapshot.source",
+      "threadId",
+      "timeline",
+      "timeline[].at",
+      "timeline[].author",
+      "timeline[].body",
+      "timeline[].kind",
+      "timeline[].noteId",
+      "timeline[].root",
+      "timeline[].system",
+      "touchedBy"
+    ],
+    "TimelineEntry:commit": [
+      "at",
+      "author",
+      "change",
+      "change.from",
+      "change.kind",
+      "change.to",
+      "kind",
+      "sha",
+      "title"
+    ],
+    "TimelineEntry:note": [
+      "at",
+      "author",
+      "body",
+      "kind",
+      "noteId",
+      "root",
+      "system"
+    ],
+    "TimelineEntry:resolved": [
+      "at",
+      "by",
+      "kind"
+    ],
+    "TimelineEntry:unresolved": [
+      "at",
+      "by",
+      "kind"
+    ],
+    "Verdict": [
+      "aiLabel",
+      "aiReason",
+      "label",
+      "reviewId",
+      "round",
+      "threadId",
+      "userOverride"
+    ]
+  }
+}
