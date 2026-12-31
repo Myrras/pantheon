@@ -1,0 +1,149 @@
+/* An inset rounded block. Selection carries no hue (the status pill is the
+   only colour), so it reads the same on every row. */
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 6px;
+  padding: 3px 6px 3px var(--sp-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-md);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--dur-1) var(--ease-out);
+}
+
+.row:hover {
+  background: var(--surface-hover);
+}
+
+.row[data-selected="true"] {
+  background: var(--row-selected);
+  border-color: var(--row-selected-ring);
+}
+
+/* Picked as assistant context with Cmd/Ctrl+click — a bolder "checked" fill,
+   the same convention as a multi-selected to-do row, and deliberately
+   distinct from merely being open: which rows the next message carries has
+   to be readable at a glance. */
+.row[data-multiselect="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Identity: an agent's session-colour square, or a terminal/service glyph. */
+.slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+
+.identity {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--session-color, var(--text-faint));
+}
+
+.row[data-quiet="true"] .name {
+  color: var(--text-muted);
+}
+
+.row[data-selected="true"] .name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.row[data-selected="true"] [data-tone="plain"] {
+  color: var(--text);
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline rename field; sized to sit in the name's slot without shifting the row. */
+.nameInput {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-md);
+  font-family: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 1px var(--sp-1);
+  margin: -1px 0;
+  outline: none;
+}
+
+/* Muted branch glyph for processes running in a Podium-managed worktree. */
+.worktreeBadge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+
+/* Hover or keyboard focus brings the actions in; only the pill's elapsed
+   time yields its space, the status word stays. :has() keeps them while
+   focus is on one of the buttons. */
+.actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.row:hover .actions,
+.row:focus-visible .actions,
+.row:has(:focus-visible) .actions {
+  display: flex;
+}
+
+.row:hover [data-pill-time],
+.row:focus-visible [data-pill-time],
+.row:has(:focus-visible) [data-pill-time] {
+  display: none;
+}
+
+.action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    background var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.action:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.actionDanger:hover {
+  background: var(--danger-bg);
+  color: var(--danger);
+}

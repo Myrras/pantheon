@@ -1,0 +1,141 @@
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  border-radius: var(--radius-md);
+}
+
+.composer[data-dragover] {
+  outline: 2px dashed var(--accent);
+  outline-offset: 2px;
+}
+
+/* One field: the text, and under it the hint and Start. */
+.field {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  transition:
+    border-color var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-1) var(--ease-out);
+}
+
+.field:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.field textarea,
+.field textarea:focus {
+  max-height: 260px;
+  padding: var(--sp-3) var(--sp-3) var(--sp-1);
+  background: none;
+  border: none;
+  box-shadow: none;
+  font-size: var(--fs-lg);
+  line-height: 1.45;
+  resize: none;
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2) var(--sp-2) var(--sp-3);
+}
+
+.foot span {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.files li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 100%;
+  padding-left: var(--sp-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+
+.files span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files button {
+  padding: 2px;
+}
+
+.off {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+/* The job line at the front desk: one line that grows with the text. */
+.composer[data-pill] {
+  gap: 0;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  box-shadow: var(--shadow-md);
+}
+
+.composer[data-pill]:focus-within {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 40%, transparent),
+    var(--shadow-md);
+}
+
+.composer[data-pill] .files {
+  padding: var(--sp-1) var(--sp-3);
+}
+
+.composer[data-pill] .field {
+  flex-direction: row;
+  align-items: flex-end;
+  background: none;
+  border: none;
+  box-shadow: none;
+}
+
+.composer[data-pill] textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 6px var(--sp-2) 6px var(--sp-3);
+  font-size: var(--fs-lg);
+}
+
+.composer[data-pill] .foot {
+  padding: 0;
+}
+
+.composer[data-pill] .foot button {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 16px;
+  font-size: var(--fs-md);
+  font-weight: 600;
+}

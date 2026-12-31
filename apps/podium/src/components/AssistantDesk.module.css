@@ -1,0 +1,168 @@
+.desk {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+/* What it holds is placed on the bot, not on the text beside it. */
+.body {
+  position: relative;
+  display: block;
+  flex: none;
+}
+
+/* Frame 0 (eyes open) and, when off, frame 6 (asleep): "needs" itself would
+   show the raised arm. */
+.desk[data-state="idle"] [data-state] > i {
+  transform: translateX(0);
+  animation: glance var(--read) steps(1) infinite;
+}
+
+.desk[data-state="off"] [data-state] > i {
+  transform: translateX(-75%);
+}
+
+/* Nothing to do: it reads the paper, and every few seconds lowers it to look
+   around. The rest pose is the lowered paper, so with reduced motion you see
+   its eyes. Clipped at the desk's edge (12 of the 16 rows). */
+.desk {
+  --read: calc(var(--dur-beat) * 7);
+}
+
+.paper {
+  position: absolute;
+  inset: 0 0 25%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* The chair has no desk to clip at, and hides the bot's own. */
+.desk[data-seated] .paper {
+  bottom: 0;
+}
+
+.desk[data-seated] .body > [data-state] {
+  clip-path: inset(0 0 25%);
+}
+
+.paper > i {
+  display: block;
+  width: var(--h);
+  height: var(--h);
+  background-size: 100% 100%;
+  image-rendering: pixelated;
+  transform: translateY(18.75%);
+  animation: peek var(--read) steps(1) infinite;
+}
+
+/* In whole pixels of the drawing (1/16), as a sprite moves. */
+@keyframes peek {
+  0% {
+    transform: translateY(0);
+  }
+
+  62% {
+    transform: translateY(6.25%);
+  }
+
+  64% {
+    transform: translateY(18.75%);
+  }
+
+  92% {
+    transform: translateY(6.25%);
+  }
+
+  94%,
+  100% {
+    transform: translateY(0);
+  }
+}
+
+/* Over the paper it looks aside once: frame 2 has the eyes to the right. */
+@keyframes glance {
+  0% {
+    transform: translateX(0);
+  }
+
+  74% {
+    transform: translateX(-25%);
+  }
+
+  84%,
+  100% {
+    transform: translateX(0);
+  }
+}
+
+/* The Slack/Teams check: two letters held up below the eyes; the
+   front one is lifted off and put back. Rest pose = 0%/100%, so the
+   reduced-motion guard leaves it still. */
+.letters {
+  position: absolute;
+  left: calc(var(--h) * 5 / 16);
+  bottom: calc(var(--h) / 4);
+  width: calc(var(--h) * 3 / 8);
+  height: calc(var(--h) * 3 / 8);
+  pointer-events: none;
+}
+
+.letters > i {
+  position: absolute;
+  inset: 0;
+  background-size: 100% 100%;
+  image-rendering: pixelated;
+}
+
+.letters > i:first-child {
+  transform: translate(-2px, -1px);
+}
+
+.letters > i:last-child {
+  animation: shuffle calc(var(--dur-beat) * 2) var(--ease-in-out) infinite;
+}
+
+@keyframes shuffle {
+  0%,
+  45%,
+  100% {
+    transform: translate(0, 0);
+    opacity: 1;
+  }
+
+  70% {
+    transform: translate(3px, -4px) rotate(8deg);
+    opacity: 0;
+  }
+
+  71% {
+    transform: translate(0, 2px);
+    opacity: 0;
+  }
+}
+
+.desk[data-state="off"] [data-state] {
+  opacity: 0.45;
+  filter: saturate(0.2);
+}
+
+/* See-through it would show the chair. */
+.desk[data-state="off"][data-seated] .body > [data-state] {
+  opacity: 1;
+  filter: saturate(0.2) brightness(0.7);
+}
+
+.text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-left: var(--sp-1);
+  align-self: center;
+}
+
+.line {
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}

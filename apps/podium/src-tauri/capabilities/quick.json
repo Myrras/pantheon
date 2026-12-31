@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick",
+  "description": "Capability for the job line over other apps: events only. It starts a job and closes with Podium's own commands.",
+  "windows": ["quick"],
+  "permissions": ["core:event:default", "log:default"]
+}

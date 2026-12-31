@@ -1,0 +1,30 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# What scripts/drive passes to the dev app and back
+.podium/drive
+
+# Rust / Cargo (workspace build output — large)
+/target
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+# Local signing identity for just dev-signed / install-signed (machine-specific)
+src-tauri/tauri.dev-signed.conf.json

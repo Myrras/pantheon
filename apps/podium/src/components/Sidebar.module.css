@@ -1,0 +1,592 @@
+/* A floating island: rounded, bordered, elevated; clips its sections. */
+.sidebar {
+  composes: glass from global;
+  height: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),
+    var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: islandIn var(--dur-3) var(--ease-out);
+}
+
+@keyframes islandIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+}
+
+/* ── Project groups ────────────────────────────────────────────────────────── */
+
+/* Scrollable stack of project groups; the footer stays pinned below it. */
+.groups {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.projectGroup {
+  flex-shrink: 0;
+}
+
+.projectGroup + .projectGroup {
+  border-top: 1px solid var(--border);
+}
+
+/* ── Project header ────────────────────────────────────────────────────────── */
+
+/*
+ * Click-to-collapse header row for one project group. Relative so the
+ * drag handle can overlay the left gutter instead of consuming its own
+ * flex slot — see .dragHandle below.
+ */
+.projectHeader {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-3);
+  min-height: 36px;
+  flex-shrink: 0;
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--dur-1) var(--ease-out);
+}
+
+.projectHeader:hover {
+  background: var(--surface-hover);
+}
+
+/* The caret's button: the header's keyboard-reachable expand/collapse
+   toggle. The icon inside rotates, not the button, so the global
+   button:active press transform cannot fight the rotation. */
+.caretButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.caretButton:hover:not(:disabled) {
+  background: none;
+}
+
+/* The caret icon wrapper rotates 90° when the group is expanded. */
+.caretWrap {
+  display: flex;
+  color: var(--text-faint);
+  flex-shrink: 0;
+  transition: transform var(--dur-2) var(--ease-out);
+}
+
+.caretWrap[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+/* Square initials badge for a project (from podium.yml or derived). */
+.projectBadge {
+  cursor: pointer;
+}
+
+/* podium.yml problem indicator; the message rides in the title tooltip. */
+.configError {
+  display: flex;
+  align-items: center;
+  color: var(--warning);
+  flex-shrink: 0;
+}
+
+.projectName {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline rename field; sized to sit in the name's slot without shifting the row. */
+.projectNameInput {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-raised, var(--surface));
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 1px var(--sp-1);
+  margin: -1px 0;
+  outline: none;
+}
+
+/*
+ * Grip handle: the drag source. Absolutely positioned so it overlays the
+ * header's left gutter instead of reserving its own flex-item width —
+ * without this, the badge/name would sit permanently indented past where
+ * the project's own subsections start. Hidden (opacity + pointer-events)
+ * until the row is hovered or focused; still draggable in the DOM at rest.
+ */
+.dragHandle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-faint);
+  cursor: grab;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.projectHeader:hover .dragHandle,
+.projectHeader:focus-visible .dragHandle,
+.projectHeader:has(:focus-visible) .dragHandle {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.dragHandle:hover {
+  color: var(--text);
+}
+
+.dragHandle:active {
+  cursor: grabbing;
+}
+
+/* The project being dragged fades; the current drop target shows a top rule. */
+.dragging {
+  opacity: 0.5;
+}
+
+.dropTarget {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+/*
+ * The name and its hover actions share one slot. The actions strip is
+ * absolutely positioned at the slot's right edge and overlays the end of
+ * the name on hover, so at rest the name gets the full width and revealing
+ * the actions never reflows the row. Because the strip lives inside the
+ * slot, it can never reach the caret, the badge or the podium.yml error
+ * icon after the slot: when the slot is narrower than the strip, the strip
+ * is clipped from its left (Rename goes first; Remove stays at the edge,
+ * away from the caret). New project actions go inside the strip, so they
+ * never cost the name any width either.
+ */
+.nameSlot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.projectActions {
+  composes: glass from global;
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  max-width: 100%;
+  overflow: hidden;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  padding-left: var(--sp-4);
+  /* The opaque part masks the name text underneath. */
+  background: linear-gradient(
+    to right,
+    transparent,
+    var(--surface-hover) var(--sp-4)
+  );
+  opacity: 0;
+  /* The strip itself never takes the pointer, only its buttons do: a click,
+     double-click (rename) or hover (the root-path tooltip) on the fade still
+     reaches the name underneath. */
+  pointer-events: none;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+
+/*
+ * Revealed on hover and on keyboard focus only. Not :focus-within: clicking
+ * the header to collapse it focuses it, and the strip would then linger
+ * after the mouse left. The header paints its hover background on keyboard
+ * focus too, so the strip's opaque fade always matches what is under it.
+ */
+.projectHeader:hover .projectActions,
+.projectHeader:focus-visible .projectActions,
+.projectHeader:has(:focus-visible) .projectActions {
+  opacity: 1;
+}
+
+.projectHeader:hover .projectAction,
+.projectHeader:focus-visible .projectAction,
+.projectHeader:has(:focus-visible) .projectAction {
+  pointer-events: auto;
+}
+
+.projectHeader:focus-visible,
+.projectHeader:has(:focus-visible) {
+  background: var(--surface-hover);
+}
+
+.projectAction {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.projectAction:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* Sections popover: the strip (and its trigger) stays visible while open.
+   The popover hangs off the header, outside the clipping strip. */
+.projectActions[data-open] {
+  opacity: 1;
+}
+
+.projectActions[data-open] .projectAction {
+  pointer-events: auto;
+}
+
+.sectionsPopover {
+  composes: glass from global;
+  position: absolute;
+  top: 100%;
+  right: var(--sp-3);
+  cursor: default;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 140px;
+  padding: var(--sp-2);
+  background: var(--surface-raised, var(--pop-surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),
+    var(--shadow-md);
+}
+
+.sectionsItem {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* The global input rule (width: 100%, padding) would stretch the checkbox
+   and push its label out of the popover. */
+.sectionsItem input {
+  width: auto;
+  padding: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+/* ── Group body ────────────────────────────────────────────────────────────── */
+/*
+ * Grid trick for smooth height animation from auto → 0 without JS.
+ * The inner wrapper must have overflow:hidden; the outer wrapper uses
+ * grid-template-rows to animate the available space for the inner child.
+ */
+
+.groupBody {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--dur-3) var(--ease-out);
+}
+
+.groupBodyCollapsed {
+  grid-template-rows: 0fr;
+}
+
+/* Indent-guide: a single line ties every subsection back to its project. */
+.groupBodyInner {
+  overflow: hidden;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin-left: var(--sp-2);
+  border-left: 1px solid var(--border);
+}
+
+/* ── Subsections (Agents / Processes / Terminals) ──────────────────────────── */
+
+.subsection {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+/* Divider between stacked subsections. */
+.subsection + .subsection {
+  border-top: 1px solid var(--border);
+}
+
+/* ── Subsection header ─────────────────────────────────────────────────────── */
+
+.sectionHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+/* Caret + icon + title: the click target that collapses the subsection. */
+.sectionToggle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* The global `button:hover:not(:disabled)` / `button:active:not(:disabled)`
+ * (0,2,1) would paint a full-width hover bar and shrink the title on press;
+ * matching their pseudo-classes outranks them, so the title only recolours. */
+.sectionToggle:hover:not(:disabled) {
+  background: none;
+  color: var(--text-muted);
+}
+
+.sectionToggle:active:not(:disabled) {
+  transform: none;
+}
+
+.sectionCount {
+  font-weight: 400;
+}
+
+.panelIcon {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.panelTitle {
+  flex: 1;
+}
+
+.placeholder {
+  padding: var(--sp-3);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  align-items: flex-start;
+}
+
+/* "+" affordance in a section header (e.g. new terminal). */
+.addBtn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-faint);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.addBtn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/*
+ * Secondary section-header action (archive, worktrees, warp, commands).
+ * Same button, hidden at rest so only the "+" stays permanently visible.
+ */
+.hoverAction {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-1) var(--ease-out);
+}
+
+.sectionHeader:hover .hoverAction,
+.sectionHeader:focus-within .hoverAction {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* List of process rows inside a subsection (the groups area scrolls). */
+.rows {
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-1) 0;
+}
+
+/* ── Footer ────────────────────────────────────────────────────────────────── */
+
+/* Pinned below the scrollable groups; hosts the add-project affordance. */
+.footer {
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.addProjectBtn {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  background: none;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition:
+    border-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.addProjectBtn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+/*
+ * Git board button: the one header action visible at rest, so it gets a pill
+ * of its own at the row's far end — the hover-only actions reveal to its
+ * left, never shifting it. Icon + open-card count; accent while open.
+ */
+.gitButton {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  margin-left: var(--sp-1);
+  flex-shrink: 0;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background var(--dur-1) var(--ease-out),
+    border-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.gitButton:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.gitButton[data-open="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.gitButton[data-error="true"]::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+/* The picker input is invisible over the badge, so its keyboard focus is
+   drawn on the badge itself. */
+.projectBadge:has(.badgeColorInput:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Invisible native colour input covering the badge: clicking the badge opens
+   the platform picker, and it stays keyboard-focusable. */
+.badgeColorInput {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+}
+
+/* Glass: a translucent fade cannot mask the name, so blur it instead; the
+   mask keeps the soft leading edge. */
+:global(:root[data-theme^="glass"]) .projectActions {
+  background: var(--surface-hover);
+  mask-image: linear-gradient(to right, transparent, #000 var(--sp-4));
+}

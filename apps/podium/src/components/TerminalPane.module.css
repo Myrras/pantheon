@@ -1,0 +1,182 @@
+.pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.kindIcon {
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.statusText {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Why an agent waits, as Claude sends it. */
+.waitingFor {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Git branch + worktree pill, pushed to the right edge of the header. */
+.gitInfo {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+
+.gitBranch {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Worktree name as a small chip after the branch. */
+.gitWorktree {
+  flex-shrink: 0;
+  padding: 0 var(--sp-1);
+  border-radius: var(--radius-sm);
+  background: var(--surface-hover);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.headerActions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+/* When the git pill precedes the controls, it owns the right-push. */
+.gitInfo + .headerActions {
+  margin-left: var(--sp-2);
+}
+
+.headerBtn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    background var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out);
+}
+
+.headerBtn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* "Assistant helper · read-only" — pushed right like the git pill, which a
+   helper (no project, no repo) normally does not have. */
+.subagentKind {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.gitInfo + .subagentKind,
+.subagentKind + .headerActions {
+  margin-left: var(--sp-2);
+}
+
+/* The name as a rename button: looks like the plain name. */
+.nameBtn {
+  min-width: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  cursor: text;
+}
+
+.nameInput {
+  min-width: 0;
+  width: 240px;
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+/* Caller's actions at the far right; pushed right unless something already is. */
+.trailing {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-shrink: 0;
+}
+
+.gitInfo + .trailing,
+.subagentKind + .trailing,
+.headerActions + .trailing {
+  margin-left: var(--sp-2);
+}
+
+/* With caller slots (Floor modal) the bar never wraps or overflows: the
+   status label and branch give way; the name and the slots keep their size. */
+.slotted .name {
+  flex-shrink: 0;
+  max-width: 240px;
+}
+
+.slotted .status {
+  overflow: hidden;
+}
+
+.slotted .status > :first-child,
+.slotted .gitInfo > svg {
+  flex-shrink: 0;
+}
+
+.slotted .statusText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

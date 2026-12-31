@@ -1,0 +1,312 @@
+/**
+ * The personal assistant's settings and state: whether it is on, how much it
+ * may start by itself, the routine check of Slack and Teams, and the helpers
+ * (agents on a job without a project). The jobs themselves are in `jobStore`.
+ */
+
+import { create } from "zustand";
+
+import {
+  assistantAutonomyGet,
+  assistantAutonomySet,
+  assistantPollingGet,
+  assistantPollingSet,
+  assistantEnabledGet,
+  assistantEnabledSet,
+  assistantNotificationsGet,
+  assistantNotificationsSet,
+  assistantSubagentsList,
+  toIpcError,
+} from "../ipc/commands";
+import type {
+  AssistantEvent,
+  AutonomyMode,
+  PollingSettings,
+  ProcessId,
+  ProcessStatus,
+  SubagentInfo,
+} from "../ipc/types";
+import { tellWhenHere } from "../lib/away";
+import { notifyAssistant } from "../lib/notify";
+import { useLayoutStore } from "./layoutStore";
+import { useProcessStore } from "./processStore";
+import { toastError, toastInfo } from "./toastStore";
+
+/**
+ * Bumped on every `subagentsChanged` snapshot, so a `loadSubagents` fetch
+ * that started before one can tell its answer is stale.
+ */
+let subagentsSnapshotGen = 0;
+
+/** The latest `loadSubagents`: only its answer counts. */
+let lastSubagentsLoad = 0;
+
+/**
+ * The ended helper rows that are past their `expiresAt` at `now`. The
+ * backend drops them itself and says so in a snapshot, but that snapshot can
+ * come late (a sleeping laptop, a webview held back while its window was
+ * hidden), so the store also lets them go on its own.
+ */
+function expiredSubagents(subagents: SubagentInfo[], now: number): Set<string> {
+  return new Set(
+    subagents
+      .filter((a) => a.expiresAt !== null && Date.parse(a.expiresAt) <= now)
+      .map((a) => a.id),
+  );
+}
+
+/** The one timer for the next row to expire (see `scheduleSubagentExpiry`). */
+let subagentExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** An agent that ticks its to-do off also hands in its result: one alert. */
+const SAME_NEWS_MS = 60_000;
+
+/** When each agent was last announced as finished (epoch ms). */
+const announced = new Map<ProcessId, number>();
+
+/** Forget who was announced — for tests, which share this module's state. */
+export function resetAnnounced(): void {
+  announced.clear();
+}
+
+/** An agent on no job has finished; the backend keeps quiet about the one in view. */
+function agentFinished(id: ProcessId, text: string): void {
+  // The "Desktop notifications" setting.
+  if (!useAssistantStore.getState().desktopNotifications) return;
+  const now = Date.now();
+  if (now - (announced.get(id) ?? -Infinity) < SAME_NEWS_MS) return;
+  announced.set(id, now);
+  const agent = useProcessStore.getState().processes.find((p) => p.id === id);
+  const name = agent?.name ?? "An agent";
+  void tellWhenHere({ title: `${name} has finished`, body: text, name });
+}
+
+const NOT_SAVED = "Setting not saved";
+
+interface AssistantState {
+  /** What a new job may start without asking; mirrors the persisted setting. */
+  autonomy: AutonomyMode;
+  /** Whether desktop notifications are on (Settings → Notifications). */
+  desktopNotifications: boolean;
+  /**
+   * The routine check of external sources (Slack/Teams); mirrors the
+   * persisted setting. `null` until that was read: it is saved as one, so a
+   * start value would overwrite the stored lists.
+   */
+  polling: PollingSettings | null;
+  /** Why the last `loadPolling` failed. */
+  pollingError: string | null;
+  /**
+   * The helpers, oldest first — mirrors the backend via `subagentsChanged`
+   * snapshots, with `process:status` applied in between.
+   */
+  subagents: SubagentInfo[];
+  /**
+   * The Slack/Teams sweep is running (`sweeping` events). Not reset when the
+   * assistant is switched off: the run still ends with its own event, and
+   * the desk shows "off" meanwhile.
+   */
+  sweeping: boolean;
+  /** Load the helpers (on app start). */
+  loadSubagents: () => Promise<void>;
+  /** Event applier for `process:status` on a helper's process. */
+  applySubagentStatus: (id: ProcessId, status: ProcessStatus) => void;
+  /** Drop the ended rows past their `expiresAt` (driven by its own timer). */
+  pruneExpiredSubagents: (now?: number) => void;
+  /** Load the stored autonomy mode (Settings → Assistant). */
+  loadAutonomy: () => Promise<void>;
+  /** Change the autonomy mode. */
+  setAutonomy: (mode: AutonomyMode) => Promise<void>;
+  /** Whether the assistant is switched on; off = nothing comes in by itself. */
+  enabled: boolean;
+  /** Load the on/off switch (on app start). */
+  loadEnabled: () => Promise<void>;
+  /** Turn the assistant on or off. */
+  setEnabled: (enabled: boolean) => Promise<void>;
+  /** Load the stored notification setting. */
+  loadDesktopNotifications: () => Promise<void>;
+  /** Turn desktop notifications on or off. */
+  setDesktopNotifications: (enabled: boolean) => Promise<void>;
+  /** Load the stored polling settings (Settings → Assistant). */
+  loadPolling: () => Promise<void>;
+  /** Replace the polling settings as one; nothing before they are loaded. */
+  setPolling: (settings: PollingSettings) => Promise<void>;
+  /** Apply one `assistant:event`. */
+  apply: (event: AssistantEvent) => void;
+  /** Text for the job composer to take over (then cleared); `null` = none. */
+  draft: string | null;
+  setDraft: (text: string | null) => void;
+  /** Bumped to ask the job composer for focus (the floor's + button). */
+  focusRequest: number;
+  requestFocus: () => void;
+}
+
+export const useAssistantStore = create<AssistantState>((set, get) => ({
+  autonomy: "confirm-destructive",
+  desktopNotifications: true,
+  enabled: true,
+  polling: null,
+  pollingError: null,
+  subagents: [],
+  sweeping: false,
+  draft: null,
+  setDraft: (draft) => set({ draft }),
+  focusRequest: 0,
+  requestFocus: () => set((s) => ({ focusRequest: s.focusRequest + 1 })),
+  loadSubagents: async () => {
+    const gen = subagentsSnapshotGen;
+    const mine = ++lastSubagentsLoad;
+    try {
+      const subagents = await assistantSubagentsList();
+      // A snapshot that landed while this was in flight is newer.
+      if (gen === subagentsSnapshotGen && mine === lastSubagentsLoad)
+        set({ subagents });
+    } catch {
+      // An empty list is a fine fallback; the next snapshot corrects it.
+    }
+  },
+  applySubagentStatus: (id, status) => {
+    if (!get().subagents.some((a) => a.id === id)) return;
+    set((s) => ({
+      subagents: s.subagents.map((a) => (a.id === id ? { ...a, status } : a)),
+    }));
+  },
+  pruneExpiredSubagents: (now = Date.now()) => {
+    const expired = expiredSubagents(get().subagents, now);
+    if (expired.size === 0) return;
+    // A row that dropped off takes its open terminal with it, as for a
+    // snapshot without it.
+    const layout = useLayoutStore.getState();
+    if (layout.openSubagent !== null && expired.has(layout.openSubagent)) {
+      layout.clearOpenSubagent();
+    }
+    set((s) => ({ subagents: s.subagents.filter((a) => !expired.has(a.id)) }));
+  },
+  loadAutonomy: async () => {
+    try {
+      set({ autonomy: await assistantAutonomyGet() });
+    } catch {
+      // The tab still works on the default; the backend stays the truth.
+    }
+  },
+  setAutonomy: async (mode) => {
+    const previous = get().autonomy;
+    set({ autonomy: mode });
+    try {
+      set({ autonomy: await assistantAutonomySet(mode) });
+    } catch (e) {
+      set({ autonomy: previous });
+      toastError(NOT_SAVED, toIpcError(e).message);
+    }
+  },
+  loadEnabled: async () => {
+    try {
+      set({ enabled: await assistantEnabledGet() });
+    } catch {
+      // Stay on the default; the backend stays the truth.
+    }
+  },
+  setEnabled: async (enabled) => {
+    const previous = get().enabled;
+    set({ enabled });
+    try {
+      set({ enabled: await assistantEnabledSet(enabled) });
+    } catch (e) {
+      set({ enabled: previous });
+      toastError(NOT_SAVED, toIpcError(e).message);
+    }
+  },
+  loadDesktopNotifications: async () => {
+    try {
+      set({ desktopNotifications: await assistantNotificationsGet() });
+    } catch {
+      // The tab still works on the default; the backend stays the truth.
+    }
+  },
+  setDesktopNotifications: async (enabled) => {
+    const previous = get().desktopNotifications;
+    set({ desktopNotifications: enabled });
+    try {
+      set({ desktopNotifications: await assistantNotificationsSet(enabled) });
+    } catch (e) {
+      set({ desktopNotifications: previous });
+      toastError(NOT_SAVED, toIpcError(e).message);
+    }
+  },
+  loadPolling: async () => {
+    set({ pollingError: null });
+    try {
+      set({ polling: await assistantPollingGet() });
+    } catch (e) {
+      set({ pollingError: toIpcError(e).message });
+    }
+  },
+  setPolling: async (settings) => {
+    const previous = get().polling;
+    if (!previous) return;
+    set({ polling: settings });
+    try {
+      set({
+        polling: await assistantPollingSet(
+          settings.intervalMinutes,
+          settings.scope,
+        ),
+      });
+    } catch (e) {
+      set({ polling: previous });
+      toastError(NOT_SAVED, toIpcError(e).message);
+    }
+  },
+  apply: (event) => {
+    switch (event.type) {
+      case "subagentsChanged": {
+        subagentsSnapshotGen++;
+        // A helper whose row dropped off takes its open terminal with it.
+        const layout = useLayoutStore.getState();
+        if (
+          layout.openSubagent !== null &&
+          !event.subagents.some((a) => a.id === layout.openSubagent)
+        ) {
+          layout.clearOpenSubagent();
+        }
+        return set({ subagents: event.subagents });
+      }
+      case "sweeping":
+        return set({ sweeping: event.active });
+      case "sweepFailed": {
+        const title = "Messages are not being checked";
+        if (get().desktopNotifications) notifyAssistant(title, event.text);
+        else toastInfo(title, event.text);
+        return;
+      }
+      case "agentFinished":
+        return agentFinished(event.processId, event.text);
+    }
+  },
+}));
+
+/**
+ * Keep one timer armed for the earliest `expiresAt` in the list, re-armed on
+ * every change to it, so an ended row leaves the screen about when the
+ * backend drops it — with no other event needed.
+ */
+function scheduleSubagentExpiry(subagents: SubagentInfo[]) {
+  if (subagentExpiryTimer !== null) clearTimeout(subagentExpiryTimer);
+  subagentExpiryTimer = null;
+  const next = Math.min(
+    ...subagents
+      .filter((a) => a.expiresAt !== null)
+      .map((a) => Date.parse(a.expiresAt as string)),
+  );
+  if (!Number.isFinite(next)) return;
+  subagentExpiryTimer = setTimeout(
+    () => useAssistantStore.getState().pruneExpiredSubagents(),
+    Math.max(0, next - Date.now()),
+  );
+}
+
+useAssistantStore.subscribe((state, prev) => {
+  if (state.subagents !== prev.subagents) {
+    scheduleSubagentExpiry(state.subagents);
+  }
+});

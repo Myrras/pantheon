@@ -1,0 +1,3369 @@
+//! Integration tests for the built-in MCP server (phase 6): lifecycle,
+//! bearer auth, the tool surface, and the agent recursion guard.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use podium_core::mcp::tools::{
+    AddTodoLinkParams, AddTodoParams, AssignTodoParams, CommentTodoParams, CreateScratchpadParams,
+    GetBoardParams, GetProcessOutputParams, ListProcessesParams, ListScratchpadsParams,
+    ListTodosParams, ListWorktreesParams, MoveBoardItemParams, PodiumTools, ProcessParams,
+    RemoveWorktreeParams, RenameSessionParams, RespawnAgentParams, ScratchpadTagParams,
+    SetScratchpadArchivedParams, SpawnAgentParams, UpdateScratchpadParams, UpdateTodoParams,
+};
+use podium_core::mcp::{self, McpServer, LOOKUP_PATH};
+use podium_core::{
+    AdapterRegistry, AgentAdapter, AgentLaunchCtx, CoreError, CoreResult, JobAgent, JobOrigin,
+    LaunchPlan, OnJob, Orchestrator, ProcessId, ProcessKind, ProcessSpec, ProcessStatus, ProjectId,
+    RestartCommands, RestartPolicy, SubagentConfig, SubagentKind, SubagentPhase, SubagentSpawned,
+    TodoId,
+};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"podium-test","version":"0.0.0"}}}"#;
+
+async fn start_server(config_dir: std::path::PathBuf) -> (Arc<Orchestrator>, McpServer) {
+    let orch = Arc::new(Orchestrator::new());
+    let server = mcp::start(Arc::clone(&orch), config_dir)
+        .await
+        .expect("mcp server starts");
+    (orch, server)
+}
+
+/// One raw HTTP/1.0 POST to `<base_url>/mcp`; returns (status, full response).
+async fn http_post_mcp(base_url: &str, token: Option<&str>, body: &str) -> (u16, String) {
+    http_post_mcp_with_session(base_url, token, None, body).await
+}
+
+/// Like [`http_post_mcp_with_session`], but against any endpoint — the
+/// lookups have their own (`LOOKUP_PATH`).
+async fn http_post_path(
+    base_url: &str,
+    path: &str,
+    token: Option<&str>,
+    session_id: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    http_post_inner(base_url, path, token, session_id, None, body).await
+}
+
+/// Like [`http_post_mcp`], but able to carry an `Mcp-Session-Id` header (the
+/// streamable-HTTP transport ties `tools/list`/`tools/call` to the session
+/// opened by `initialize`).
+async fn http_post_mcp_with_session(
+    base_url: &str,
+    token: Option<&str>,
+    session_id: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    http_post_inner(base_url, "/mcp", token, session_id, None, body).await
+}
+
+async fn http_post_inner(
+    base_url: &str,
+    path: &str,
+    token: Option<&str>,
+    session_id: Option<&str>,
+    caller_key: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let addr = base_url.strip_prefix("http://").expect("http url");
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let session = session_id
+        .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+        .unwrap_or_default();
+    // A sub-agent's caller key, as its MCP config sends it.
+    let session = match caller_key {
+        Some(key) => format!("{session}{}: {key}\r\n", podium_core::mcp::CALLER_HEADER),
+        None => session,
+    };
+    // HTTP/1.0 so the server answers with a close-delimited body rather than
+    // chunked encoding: chunk-size lines would otherwise sit between the
+    // bytes of the payload, and where the chunks fall is not ours to control
+    // (a local filter on the loopback path can re-chunk a response).
+    let request = format!(
+        "POST {path} HTTP/1.0\r\nHost: {addr}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n{auth}{session}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    timeout(TEST_TIMEOUT, stream.read_to_end(&mut response))
+        .await
+        .expect("timely response")
+        .expect("read response");
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let head = text
+        .split_once("\r\n\r\n")
+        .map_or(text.as_str(), |(h, _)| h);
+    assert!(
+        !head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "expected a close-delimited HTTP/1.0 body, got a chunked one"
+    );
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status line");
+    (status, text)
+}
+
+/// Pull the `Mcp-Session-Id` response header out of a raw HTTP response
+/// (case-insensitive header name, as HTTP requires).
+fn extract_session_id(response: &str) -> String {
+    response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("mcp-session-id") {
+                Some(value.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .expect("Mcp-Session-Id response header present")
+}
+
+/// The JSON-RPC payload of a raw HTTP response. The server answers either
+/// `application/json` (a plain body) or `text/event-stream` (one `data: `
+/// line per SSE event) — either way, the payload we want is
+/// the first `{...}` JSON object in the response.
+fn extract_json_body(response: &str) -> serde_json::Value {
+    let start = response.find('{').expect("json object in body");
+    let mut depth = 0usize;
+    let mut end = start;
+    for (i, c) in response[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    serde_json::from_str(&response[start..end]).expect("valid json body")
+}
+
+/// Text of the first content block of a tool result (shape-agnostic).
+fn first_text(result: &CallToolResult) -> String {
+    let value = serde_json::to_value(result).expect("serialize tool result");
+    value["content"][0]["text"]
+        .as_str()
+        .expect("text content")
+        .to_string()
+}
+
+async fn wait_for_exit(orch: &Orchestrator, id: ProcessId) {
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let status = orch
+                .list_processes(None)
+                .into_iter()
+                .find(|p| p.id == id)
+                .expect("process listed")
+                .status;
+            if matches!(status, ProcessStatus::Exited { .. }) {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for process to exit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_on_ephemeral_localhost_port_and_wipes_config_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = dir.path().join("mcp");
+    std::fs::create_dir_all(&config_dir).expect("create config dir");
+    std::fs::write(config_dir.join("agent-stale.json"), "{}").expect("write stale file");
+
+    let (_orch, server) = start_server(config_dir.clone()).await;
+
+    assert!(server.url().starts_with("http://127.0.0.1:"));
+    assert_eq!(server.token().len(), 64, "64-char hex token");
+    assert!(server.token().chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(config_dir.is_dir(), "config dir recreated");
+    assert!(
+        !config_dir.join("agent-stale.json").exists(),
+        "stale configs from previous runs are wiped"
+    );
+
+    // The stdio bridge discovers the server through this file.
+    let connect_file = config_dir.join("server.json");
+    let connect: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&connect_file).expect("server.json written"))
+            .expect("valid json");
+    assert_eq!(connect["url"], server.url());
+    assert_eq!(connect["token"], server.token());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&connect_file)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "server.json must be private");
+    }
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_requests_without_or_with_wrong_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_orch, server) = start_server(dir.path().join("mcp")).await;
+
+    let (status, _) = http_post_mcp(server.url(), None, INITIALIZE).await;
+    assert_eq!(status, 401, "missing token is rejected");
+
+    let (status, _) = http_post_mcp(server.url(), Some("wrong-token"), INITIALIZE).await;
+    assert_eq!(status, 401, "wrong token is rejected");
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_succeeds_with_the_bearer_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_orch, server) = start_server(dir.path().join("mcp")).await;
+
+    let (status, response) = http_post_mcp(server.url(), Some(server.token()), INITIALIZE).await;
+    assert_eq!(status, 200);
+    assert!(
+        response.contains("protocolVersion"),
+        "initialize result returned: {response}"
+    );
+    server.stop();
+}
+
+const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+fn tools_list_request(id: u64) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_list_includes_scratchpad_tools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_orch, server) = start_server(dir.path().join("mcp")).await;
+
+    let (status, init_response) =
+        http_post_mcp(server.url(), Some(server.token()), INITIALIZE).await;
+    assert_eq!(status, 200);
+    let session_id = extract_session_id(&init_response);
+
+    let (status, _) = http_post_mcp_with_session(
+        server.url(),
+        Some(server.token()),
+        Some(&session_id),
+        INITIALIZED,
+    )
+    .await;
+    assert_eq!(status, 202, "initialized notification accepted");
+
+    let (status, list_response) = http_post_mcp_with_session(
+        server.url(),
+        Some(server.token()),
+        Some(&session_id),
+        &tools_list_request(2),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let body = extract_json_body(&list_response);
+    let tools = body["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect::<Vec<_>>();
+    for name in [
+        "list_scratchpads",
+        "create_scratchpad",
+        "update_scratchpad",
+        "add_scratchpad_tag",
+        "remove_scratchpad_tag",
+        "set_scratchpad_archived",
+        "create_worktree",
+        "list_worktrees",
+        "remove_worktree",
+        "get_board",
+        "move_board_item",
+    ] {
+        assert!(
+            tools.contains(&name),
+            "{name} missing from tools/list: {tools:?}"
+        );
+    }
+    // A tool that is gone, called by an agent an older version started.
+    let request = tools_call_request(9, "a_tool_that_is_gone", serde_json::json!({}));
+    let (status, response) = http_post_mcp_with_session(
+        server.url(),
+        Some(server.token()),
+        Some(&session_id),
+        &request,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let body = extract_json_body(&response);
+    assert_eq!(body["error"]["message"], "tool not found", "{body}");
+    server.stop();
+}
+
+// `printf` is not a `cmd.exe` builtin, so on Windows this process fails to
+// produce the expected ANSI-coded "red" output.
+#[cfg_attr(windows, ignore = "printf has no cmd.exe equivalent")]
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_list_projects_and_read_ansi_stripped_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let projects = tools.list_projects().await.expect("list_projects");
+    assert!(
+        first_text(&projects).contains(&project_id.to_string()),
+        "list_projects returns the open project"
+    );
+
+    let pid = orch
+        .add_process(
+            project_id,
+            ProcessSpec {
+                name: "colors".to_string(),
+                command: r"printf '\033[31mred\033[0m plain\n'".to_string(),
+                cwd: dir.path().to_path_buf(),
+                env: Vec::new(),
+                kind: ProcessKind::Service,
+                restart_policy: RestartPolicy::Never,
+                color: None,
+            },
+        )
+        .await
+        .expect("add process");
+    orch.start_process(pid).await.expect("start process");
+    wait_for_exit(&orch, pid).await;
+
+    let output = tools
+        .get_process_output(Parameters(GetProcessOutputParams {
+            process_id: pid.to_string(),
+            lines: None,
+        }))
+        .await
+        .expect("get_process_output");
+    let text = first_text(&output);
+    assert!(text.contains("red"), "output captured: {text:?}");
+    assert!(!text.contains('\u{1b}'), "ANSI escapes stripped: {text:?}");
+
+    orch.shutdown().await;
+}
+
+/// An agent's command holds its whole prompt: requests, colleagues' text,
+/// notes. A dev server's says how it runs.
+#[cfg_attr(windows, ignore = "the fake agent runs `sleep`")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_prompt_is_not_shown_to_other_sessions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, server, _adapter) = subagent_server(dir.path()).await;
+    let root = dir.path().join("webshop");
+    std::fs::create_dir_all(&root).expect("project dir");
+    let project = orch.open_project(root.clone()).await.expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+    let shell = orch
+        .add_process(
+            project,
+            ProcessSpec {
+                name: "shell".to_string(),
+                command: "sleep 60".to_string(),
+                cwd: root,
+                env: Vec::new(),
+                kind: ProcessKind::Terminal,
+                restart_policy: RestartPolicy::Never,
+                color: None,
+            },
+        )
+        .await
+        .expect("add process");
+    let agent = orch
+        .spawn_agent(
+            project,
+            Some("taskfake".to_string()),
+            Some("fix".to_string()),
+            Some("sleep 30 # SECRET".to_string()),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+    let helper = start_helper(&orch, SubagentKind::Full, "sleep 30 # SECRET")
+        .await
+        .process_id;
+
+    let listed = tools
+        .list_processes(Parameters(ListProcessesParams { project_id: None }))
+        .await
+        .expect("list_processes");
+    let mut seen = vec![first_text(&listed)];
+    for id in [shell, agent, helper] {
+        let status = tools
+            .get_process_status(Parameters(ProcessParams {
+                process_id: id.to_string(),
+            }))
+            .await
+            .expect("get_process_status");
+        seen.push(first_text(&status));
+    }
+    for text in &seen {
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+    let listed: serde_json::Value = serde_json::from_str(&seen[0]).expect("json");
+    let command = |id: ProcessId| {
+        let id = id.to_string();
+        let all = listed.as_array().expect("a list");
+        all.iter().find(|p| p["id"] == id.as_str()).expect("listed")["command"].clone()
+    };
+    assert_eq!(command(shell), "sleep 60");
+    assert!(command(agent).is_null());
+    server.stop();
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_process_tool_removes_it_from_the_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let pid = orch
+        .add_process(
+            project_id,
+            ProcessSpec {
+                name: "sleeper".to_string(),
+                command: "sleep 60".to_string(),
+                cwd: dir.path().to_path_buf(),
+                env: Vec::new(),
+                kind: ProcessKind::Service,
+                restart_policy: RestartPolicy::Never,
+                color: None,
+            },
+        )
+        .await
+        .expect("add process");
+
+    tools
+        .remove_process(Parameters(ProcessParams {
+            process_id: pid.to_string(),
+        }))
+        .await
+        .expect("remove_process");
+
+    assert!(
+        orch.list_processes(Some(project_id)).is_empty(),
+        "process removed from the list"
+    );
+
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn todo_tools_update_and_comment_round_trip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let added = tools
+        .add_todo(Parameters(AddTodoParams {
+            project_id: project_id.to_string(),
+            text: "wire up auth".to_string(),
+            description: Some("start from the existing session handler".to_string()),
+        }))
+        .await
+        .expect("add_todo");
+    let added_text = first_text(&added);
+    assert!(
+        added_text.contains("start from the existing session handler"),
+        "{added_text:?}"
+    );
+    let todo_id = serde_json::from_str::<serde_json::Value>(&added_text).expect("todo json")["id"]
+        .as_str()
+        .expect("todo id")
+        .to_string();
+
+    let updated = tools
+        .update_todo(Parameters(UpdateTodoParams {
+            project_id: project_id.to_string(),
+            todo_id: todo_id.clone(),
+            text: Some("wire up OAuth".to_string()),
+            description: Some("use the shared provider".to_string()),
+        }))
+        .await
+        .expect("update_todo");
+    let updated_text = first_text(&updated);
+    assert!(updated_text.contains("wire up OAuth"), "{updated_text:?}");
+    assert!(
+        updated_text.contains("use the shared provider"),
+        "{updated_text:?}"
+    );
+
+    tools
+        .comment_todo(Parameters(CommentTodoParams {
+            project_id: project_id.to_string(),
+            todo_id: todo_id.clone(),
+            text: "handler stubbed out".to_string(),
+            author: Some("claude".to_string()),
+        }))
+        .await
+        .expect("comment_todo");
+
+    let linked = tools
+        .add_todo_link(Parameters(AddTodoLinkParams {
+            project_id: project_id.to_string(),
+            todo_id: todo_id.clone(),
+            url: "https://gitlab.example.com/acme/web/-/issues/42".to_string(),
+            label: Some("#42 Fix login".to_string()),
+        }))
+        .await
+        .expect("add_todo_link");
+    let linked_text = first_text(&linked);
+    assert!(linked_text.contains("#42 Fix login"), "{linked_text:?}");
+
+    // A non-http(s) url is rejected.
+    let bad = tools
+        .add_todo_link(Parameters(AddTodoLinkParams {
+            project_id: project_id.to_string(),
+            todo_id: todo_id.clone(),
+            url: "ftp://nope".to_string(),
+            label: None,
+        }))
+        .await;
+    assert!(bad.is_err(), "non-http url must be rejected");
+
+    // list_todos must reflect the revised text/description and link — but
+    // carry the comments as a count only, so a chatty to-do cannot blow up
+    // the listing.
+    let listed_result = tools
+        .list_todos(Parameters(ListTodosParams {
+            project_id: project_id.to_string(),
+            todo_id: None,
+            include_archived: None,
+        }))
+        .await
+        .expect("list_todos");
+    let listed = first_text(&listed_result);
+    assert!(listed.contains("wire up OAuth"), "{listed:?}");
+    assert!(listed.contains("#42 Fix login"), "{listed:?}");
+    assert!(listed.contains("\"commentCount\": 1"), "{listed:?}");
+    assert!(
+        !listed.contains("handler stubbed out"),
+        "comment bodies must stay out of the listing: {listed:?}"
+    );
+
+    // Asking for the one to-do returns the history the listing left out.
+    let detail_result = tools
+        .list_todos(Parameters(ListTodosParams {
+            project_id: project_id.to_string(),
+            todo_id: Some(todo_id.clone()),
+            include_archived: None,
+        }))
+        .await
+        .expect("list_todos detail");
+    let detail = first_text(&detail_result);
+    assert!(detail.contains("handler stubbed out"), "{detail:?}");
+    assert!(detail.contains("claude"), "{detail:?}");
+
+    // An unknown id is an error, not an empty listing.
+    assert!(
+        tools
+            .list_todos(Parameters(ListTodosParams {
+                project_id: project_id.to_string(),
+                todo_id: Some(uuid::Uuid::new_v4().to_string()),
+                include_archived: None,
+            }))
+            .await
+            .is_err(),
+        "an unknown to-do id must be refused"
+    );
+
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_todos_includes_archived_todos_only_when_asked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    orch.add_todo(project_id, "still on the board", None)
+        .expect("add active");
+    let shelved = orch
+        .add_todo(project_id, "shelved for now", None)
+        .expect("add archived");
+    orch.set_todo_archived(project_id, shelved.id, true)
+        .expect("archive");
+
+    let list = |include_archived, todo_id: Option<String>| {
+        tools.list_todos(Parameters(ListTodosParams {
+            project_id: project_id.to_string(),
+            todo_id,
+            include_archived,
+        }))
+    };
+
+    // Default (and explicit false): the active list only, as before.
+    for flag in [None, Some(false)] {
+        let listed = first_text(&list(flag, None).await.expect("list_todos"));
+        assert!(listed.contains("still on the board"), "{listed:?}");
+        assert!(!listed.contains("shelved for now"), "{listed:?}");
+    }
+
+    // Asked for: the archived one comes after the active one, marked as such.
+    let listed = first_text(&list(Some(true), None).await.expect("list_todos"));
+    let active_at = listed.find("still on the board").expect("{listed:?}");
+    let archived_at = listed.find("shelved for now").expect("{listed:?}");
+    assert!(active_at < archived_at, "{listed:?}");
+    assert!(listed.contains("\"archived\": true"), "{listed:?}");
+
+    // Reading one archived to-do in full works only with the flag.
+    let id = Some(shelved.id.to_string());
+    assert!(
+        list(None, id.clone()).await.is_err(),
+        "an archived to-do stays out of the default lookup"
+    );
+    let detail = first_text(&list(Some(true), id).await.expect("archived detail"));
+    assert!(detail.contains("shelved for now"), "{detail:?}");
+
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_scratchpad_round_trip_via_mcp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let created = tools
+        .create_scratchpad(Parameters(CreateScratchpadParams {
+            project_id: project_id.to_string(),
+            author: None,
+        }))
+        .await
+        .expect("create_scratchpad");
+    let created_json: serde_json::Value =
+        serde_json::from_str(&first_text(&created)).expect("scratchpad json");
+    assert_eq!(created_json["projectId"], project_id.to_string());
+    assert_eq!(created_json["content"], "");
+    let scratchpad_id = created_json["id"]
+        .as_str()
+        .expect("scratchpad id")
+        .to_string();
+    let created_updated_at = created_json["updatedAt"]
+        .as_str()
+        .expect("updatedAt")
+        .to_string();
+
+    let updated = tools
+        .update_scratchpad(Parameters(UpdateScratchpadParams {
+            project_id: project_id.to_string(),
+            id: scratchpad_id.clone(),
+            content: "meeting notes".to_string(),
+            expected_updated_at: created_updated_at.clone(),
+            author: None,
+        }))
+        .await
+        .expect("update_scratchpad");
+    let updated_text = first_text(&updated);
+    assert!(updated_text.contains("meeting notes"), "{updated_text:?}");
+    assert!(
+        updated_text.contains("\"updatedBy\": \"agent\""),
+        "{updated_text:?}"
+    );
+    let updated_json: serde_json::Value = serde_json::from_str(&updated_text).unwrap();
+    let updated_updated_at = updated_json["updatedAt"].as_str().unwrap().to_string();
+
+    // A stale expected_updated_at (the original create timestamp, since
+    // superseded) is rejected as a conflict instead of clobbering the edit.
+    let stale = tools
+        .update_scratchpad(Parameters(UpdateScratchpadParams {
+            project_id: project_id.to_string(),
+            id: scratchpad_id.clone(),
+            content: "stale content".to_string(),
+            expected_updated_at: created_updated_at,
+            author: None,
+        }))
+        .await;
+    assert!(stale.is_err(), "stale timestamp must be rejected");
+
+    // An explicit author overrides the "agent" default; the fresh timestamp
+    // from the prior update succeeds.
+    let renamed_author = tools
+        .update_scratchpad(Parameters(UpdateScratchpadParams {
+            project_id: project_id.to_string(),
+            id: scratchpad_id.clone(),
+            content: "meeting notes v2".to_string(),
+            expected_updated_at: updated_updated_at,
+            author: Some("claude-code".to_string()),
+        }))
+        .await
+        .expect("update_scratchpad with explicit author");
+    let renamed_text = first_text(&renamed_author);
+    assert!(
+        renamed_text.contains("\"updatedBy\": \"claude-code\""),
+        "{renamed_text:?}"
+    );
+
+    // Tags and archiving round-trip too.
+    let tagged = tools
+        .add_scratchpad_tag(Parameters(ScratchpadTagParams {
+            project_id: project_id.to_string(),
+            id: scratchpad_id.clone(),
+            tag: "meeting".to_string(),
+        }))
+        .await
+        .expect("add_scratchpad_tag");
+    assert!(first_text(&tagged).contains("meeting"));
+
+    let untagged = tools
+        .remove_scratchpad_tag(Parameters(ScratchpadTagParams {
+            project_id: project_id.to_string(),
+            id: scratchpad_id.clone(),
+            tag: "meeting".to_string(),
+        }))
+        .await
+        .expect("remove_scratchpad_tag");
+    assert!(!first_text(&untagged).contains("\"meeting\""));
+
+    let archived = tools
+        .set_scratchpad_archived(Parameters(SetScratchpadArchivedParams {
+            project_id: project_id.to_string(),
+            id: scratchpad_id,
+            archived: true,
+        }))
+        .await
+        .expect("set_scratchpad_archived");
+    assert!(first_text(&archived).contains("\"archived\": true"));
+
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_scratchpads_round_trip_via_mcp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    tools
+        .create_scratchpad(Parameters(CreateScratchpadParams {
+            project_id: project_id.to_string(),
+            author: None,
+        }))
+        .await
+        .expect("create_scratchpad");
+
+    let listed = tools
+        .list_scratchpads(Parameters(ListScratchpadsParams {
+            project_id: project_id.to_string(),
+        }))
+        .await
+        .expect("list_scratchpads");
+    let listed_json: serde_json::Value =
+        serde_json::from_str(&first_text(&listed)).expect("scratchpad list json");
+    let items = listed_json.as_array().expect("array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["projectId"], project_id.to_string());
+
+    orch.shutdown().await;
+}
+
+/// Adapter whose "agent" is just a long sleep, for cap testing.
+///
+/// Every test below (and the other fake adapters further down: `EchoAdapter`,
+/// `BetaAdapter`, `PromptEchoAdapter`) plans a command line for a binary that
+/// is not installed, or not reliably present, on Windows (`sleep`, `fake-agent`,
+/// `echo-agent`, `beta-agent`, `/opt/echo`, …) — `sleep` only resolves there via
+/// Git for Windows' `usr\bin` on `PATH`, which GitHub's `windows-latest` runner
+/// happens to have but which isn't guaranteed. On Unix that is harmless:
+/// `ProcessKind::Agent` still runs through the login shell (`$SHELL -lic
+/// <command>`, see `PtyProcess::build_command`), so the *shell* spawns fine and
+/// only the command it tries to run inside fails — invisibly, since none of
+/// these tests waits on the process's own exit. On Windows, `build_command`
+/// bypasses the shell entirely for agent commands (see its doc comment) and
+/// hands the binary straight to `CreateProcessW`; an unresolved binary makes
+/// that spawn itself fail, so `spawn_agent`/`add_process` + `start_process`
+/// return `Err` before the test's own assertions ever run — and for `sleep`
+/// specifically, whether it resolves at all is environment-dependent. Every
+/// test that spawns one of these fake adapters is therefore
+/// `#[cfg_attr(windows, ignore)]`.
+struct FakeAgentAdapter;
+
+impl AgentAdapter for FakeAgentAdapter {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Fake"
+    }
+
+    fn binary(&self) -> &'static str {
+        "fake-agent"
+    }
+
+    fn build_launch(&self, _ctx: &AgentLaunchCtx) -> CoreResult<LaunchPlan> {
+        Ok(LaunchPlan {
+            command: "sleep 30".to_string(),
+            env: Vec::new(),
+            restart: None,
+        })
+    }
+
+    fn is_available(&self, _wsl: Option<&podium_core::platform::WslBackend>) -> bool {
+        true
+    }
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_is_capped_at_eight_active_agents_per_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+
+    for n in 1..=8 {
+        orch.spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("agent {n} under the cap should spawn: {e}"));
+    }
+
+    let err = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect_err("ninth concurrent agent must be rejected");
+    assert!(
+        matches!(err, CoreError::AgentLimitReached),
+        "unexpected error: {err}"
+    );
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_spawned_from_todo_takes_the_todo_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("add todo");
+
+    // No explicit name: the window inherits the to-do's text.
+    let first = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for todo");
+    // A second agent on the same to-do is deduplicated, not renamed generically.
+    let second = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn second agent for todo");
+
+    let procs = orch.list_processes(Some(project_id));
+    let name_of = |id| {
+        procs
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone())
+            .expect("process present")
+    };
+    assert_eq!(name_of(first), "wire up OAuth");
+    assert_eq!(name_of(second), "wire up OAuth-2");
+
+    // An explicit name still wins over the to-do's text.
+    let named = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            Some("custom".to_string()),
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn named agent for todo");
+    assert_eq!(
+        name_of_in(&orch.list_processes(Some(project_id)), named),
+        "custom"
+    );
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawning_on_a_todo_assigns_the_agent_and_unassign_clears_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("add todo");
+
+    // Before any agent, the to-do has no assignment.
+    let listed = orch.list_todos(project_id).expect("list todos");
+    assert!(listed[0].assigned_agent.is_none());
+
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for todo");
+
+    // Spawning on the to-do links the agent to it, enriched in list_todos.
+    let listed = orch.list_todos(project_id).expect("list todos");
+    let assigned = listed[0]
+        .assigned_agent
+        .as_ref()
+        .expect("agent assigned after spawn");
+    assert_eq!(assigned.process_id, agent);
+    assert_eq!(assigned.name, "wire up OAuth");
+    assert_eq!(orch.agent_for_todo(todo.id), Some(agent));
+
+    // Unassigning clears the link (and returns the enriched, now-empty to-do).
+    let after = orch.unassign_todo(project_id, todo.id).expect("unassign");
+    assert!(after.assigned_agent.is_none());
+    assert!(orch.list_todos(project_id).expect("list")[0]
+        .assigned_agent
+        .is_none());
+    assert_eq!(orch.agent_for_todo(todo.id), None);
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_an_agent_clears_its_todo_assignment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("add todo");
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for todo");
+    assert_eq!(orch.agent_for_todo(todo.id), Some(agent));
+
+    orch.remove_process(agent).await.expect("remove agent");
+    assert_eq!(orch.agent_for_todo(todo.id), None);
+    assert!(orch.list_todos(project_id).expect("list")[0]
+        .assigned_agent
+        .is_none());
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn assign_todo_tool_self_assigns_a_running_agent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    // A bare agent (no to-do handed to it at launch) and a separate to-do.
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn bare agent");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("add todo");
+    assert_eq!(orch.agent_for_todo(todo.id), None);
+
+    let assigned = tools
+        .assign_todo(Parameters(AssignTodoParams {
+            project_id: project_id.to_string(),
+            todo_id: todo.id.to_string(),
+            process_id: agent.to_string(),
+        }))
+        .await
+        .expect("assign_todo");
+    let text = first_text(&assigned);
+    assert!(text.contains(&agent.to_string()), "{text:?}");
+    assert_eq!(orch.agent_for_todo(todo.id), Some(agent));
+
+    // A non-agent process (or an unknown one) is rejected.
+    let bogus = tools
+        .assign_todo(Parameters(AssignTodoParams {
+            project_id: project_id.to_string(),
+            todo_id: todo.id.to_string(),
+            process_id: ProcessId::new().to_string(),
+        }))
+        .await;
+    assert!(bogus.is_err(), "unknown process must be rejected");
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_session_tool_renames_the_calling_agent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+
+    let renamed = tools
+        .rename_session(Parameters(RenameSessionParams {
+            process_id: agent.to_string(),
+            name: "  Wiring up OAuth  ".to_string(),
+        }))
+        .await
+        .expect("rename_session");
+    assert!(first_text(&renamed).contains("Wiring up OAuth"));
+    let listed = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| p.id == agent)
+        .expect("agent in list");
+    assert_eq!(listed.name, "Wiring up OAuth", "trimmed name persists");
+
+    // Blank names are rejected.
+    assert!(tools
+        .rename_session(Parameters(RenameSessionParams {
+            process_id: agent.to_string(),
+            name: "   ".to_string(),
+        }))
+        .await
+        .is_err());
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn list_processes_marks_the_viewed_agent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+    let spawn = |name: &str| {
+        orch.spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            Some(name.to_string()),
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+    };
+    let watched = spawn("Watched").await.expect("spawn agent");
+    let other = spawn("Other").await.expect("spawn agent");
+    orch.set_viewing(Some(watched));
+
+    let listed = tools
+        .list_processes(Parameters(ListProcessesParams { project_id: None }))
+        .await
+        .expect("list_processes");
+    let listed: serde_json::Value = serde_json::from_str(&first_text(&listed)).expect("json");
+    let viewing_of = |id: ProcessId| {
+        listed
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|p| p["id"] == id.to_string())
+            .map(|p| p["viewing"].clone())
+    };
+    assert_eq!(viewing_of(watched), Some(serde_json::json!(true)));
+    assert_eq!(viewing_of(other), Some(serde_json::json!(false)));
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_tool_accepts_multiple_todo_ids_as_one_agent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let a = orch
+        .add_todo(project_id, "wire up auth", None)
+        .expect("todo a");
+    let b = orch
+        .add_todo(project_id, "write tests", None)
+        .expect("todo b");
+
+    // Both to-dos (with `todo_id` overlapping `todo_ids` to prove dedup) go to
+    // one agent. With several grouped, picking one to-do's text as the name is
+    // arbitrary, so the window is left generically named (the adapter binary)
+    // and the agent renames itself once it has read them all.
+    let spawned = tools
+        .spawn_agent(Parameters(SpawnAgentParams {
+            project_id: project_id.to_string(),
+            prompt: None,
+            name: None,
+            adapter_id: Some("fake".to_string()),
+            todo_id: Some(a.id.to_string()),
+            todo_ids: Some(vec![a.id.to_string(), b.id.to_string()]),
+            scratchpad_id: None,
+            scratchpad_ids: None,
+            worktree: None,
+            worktree_name: None,
+            args: None,
+        }))
+        .await
+        .expect("spawn_agent over MCP");
+    let name = serde_json::from_str::<serde_json::Value>(&first_text(&spawned))
+        .expect("process json")["name"]
+        .as_str()
+        .expect("name")
+        .to_string();
+    assert_eq!(name, "fake-agent", "grouped to-dos don't borrow one's text");
+
+    // Exactly one agent was created for the two to-dos.
+    let agents = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .filter(|p| matches!(p.kind, ProcessKind::Agent { .. }))
+        .count();
+    assert_eq!(agents, 1);
+
+    orch.shutdown().await;
+}
+
+/// Like [`FakeAgentAdapter`], but writes the prompt into the command line so
+/// a test can see what the agent was actually launched with.
+struct PromptEchoAdapter;
+
+impl AgentAdapter for PromptEchoAdapter {
+    fn id(&self) -> &'static str {
+        "echo"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Echo"
+    }
+
+    fn binary(&self) -> &'static str {
+        "echo-agent"
+    }
+
+    fn build_launch(&self, ctx: &AgentLaunchCtx) -> CoreResult<LaunchPlan> {
+        Ok(LaunchPlan {
+            command: format!("sleep 30 # {}", ctx.prompt.unwrap_or("")),
+            env: Vec::new(),
+            restart: None,
+        })
+    }
+
+    fn is_available(&self, _wsl: Option<&podium_core::platform::WslBackend>) -> bool {
+        true
+    }
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn respawn_agent_hands_the_to_do_and_the_answer_to_a_fresh_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(PromptEchoAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let todo = orch
+        .add_todo(project_id, "wire up auth", None)
+        .expect("add to-do");
+    let stuck = orch
+        .spawn_agent(
+            project_id,
+            Some("echo".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            Vec::new(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn the stuck agent");
+
+    let spawned = tools
+        .respawn_agent(Parameters(RespawnAgentParams {
+            process_id: stuck.to_string(),
+            answer: "Use the release branch, not main. See @/answer.".to_string(),
+            task: Some("See @/task".to_string()),
+        }))
+        .await
+        .expect("respawn over MCP");
+    let info: serde_json::Value =
+        serde_json::from_str(&first_text(&spawned)).expect("process json");
+    let fresh: ProcessId = info["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("process id");
+    assert_ne!(fresh, stuck, "a replacement, not the same session");
+
+    // The answer travels in the prompt, and so does the to-do it inherited —
+    // that context is exactly what the caller could not have reassembled.
+    assert!(
+        info.get("command").is_none(),
+        "its prompt stays out: {info}"
+    );
+    let command = orch.process_info(fresh).expect("process").command;
+    assert!(
+        command.contains("Use the release branch, not main."),
+        "the answer is missing from the prompt: {command}"
+    );
+    assert!(
+        command.contains("wire up auth"),
+        "the inherited to-do is missing from the prompt: {command}"
+    );
+    // Of an agent's words, none puts a file in the prompt by itself.
+    assert_eq!(command.matches("See @\u{200b}/").count(), 2, "{command}");
+    let spawned = tools
+        .spawn_agent(Parameters(SpawnAgentParams {
+            project_id: project_id.to_string(),
+            prompt: Some("See @/prompt".to_string()),
+            name: None,
+            adapter_id: Some("echo".to_string()),
+            todo_id: None,
+            todo_ids: None,
+            scratchpad_id: None,
+            scratchpad_ids: None,
+            worktree: None,
+            worktree_name: None,
+            args: None,
+        }))
+        .await
+        .expect("spawn over MCP");
+    let info: serde_json::Value =
+        serde_json::from_str(&first_text(&spawned)).expect("process json");
+    let sibling = info["id"].as_str().expect("id").parse();
+    let command = orch.process_info(sibling.expect("process id"));
+    let command = command.expect("process").command;
+    assert!(command.contains("See @\u{200b}/prompt"), "{command}");
+
+    // The to-do changed hands, so the sidebar shows the live session owning it.
+    let owner = orch
+        .list_todos(project_id)
+        .expect("list to-dos")
+        .into_iter()
+        .find(|t| t.id == todo.id)
+        .expect("the to-do")
+        .assigned_agent
+        .expect("assigned");
+    assert_eq!(owner.process_id, fresh);
+
+    // The stuck one is on its way out rather than left running alongside.
+    let old = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| p.id == stuck)
+        .expect("the stuck agent");
+    assert!(
+        !matches!(old.status, ProcessStatus::Running { .. }),
+        "the stuck agent kept running: {:?}",
+        old.status
+    );
+
+    orch.shutdown().await;
+}
+
+/// Without a to-do there is nothing to carry the task, so an answer on its own
+/// would spawn a session that knows only the reply to a question nobody asked
+/// it. Refusing beats burning an agent.
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn respawning_an_agent_with_no_to_do_needs_a_task_as_well() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(PromptEchoAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let stuck = orch
+        .spawn_agent(
+            project_id,
+            Some("echo".to_string()),
+            None,
+            Some("look at the failing build".to_string()),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn the stuck agent");
+
+    let refused = tools
+        .respawn_agent(Parameters(RespawnAgentParams {
+            process_id: stuck.to_string(),
+            answer: "Use the release branch.".to_string(),
+            task: None,
+        }))
+        .await;
+    assert!(refused.is_err(), "a contextless respawn should be refused");
+    assert!(
+        matches!(
+            orch.list_processes(Some(project_id))
+                .into_iter()
+                .find(|p| p.id == stuck)
+                .expect("the stuck agent")
+                .status,
+            ProcessStatus::Running { .. }
+        ),
+        "a refused respawn must not have stopped anything"
+    );
+
+    // With the task supplied it goes through, carrying both halves.
+    let spawned = tools
+        .respawn_agent(Parameters(RespawnAgentParams {
+            process_id: stuck.to_string(),
+            answer: "Use the release branch.".to_string(),
+            task: Some("look at the failing build".to_string()),
+        }))
+        .await
+        .expect("respawn with a task");
+    let info: serde_json::Value =
+        serde_json::from_str(&first_text(&spawned)).expect("process json");
+    let fresh: ProcessId = info["id"].as_str().expect("id").parse().expect("id");
+    let command = orch.process_info(fresh).expect("process").command;
+    assert!(command.contains("look at the failing build"), "{command}");
+    assert!(command.contains("Use the release branch."), "{command}");
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawning_on_a_scratchpad_assigns_the_agent_and_unassign_clears_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let pad = orch
+        .add_scratchpad(project_id, "User")
+        .expect("add scratchpad");
+
+    // Before any agent, the scratchpad has no assignment.
+    let listed = orch.list_scratchpads(project_id).expect("list scratchpads");
+    assert!(listed[0].assigned_agent.is_none());
+
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![pad.id],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for scratchpad");
+
+    // Spawning on the scratchpad links the agent to it, enriched in
+    // list_scratchpads.
+    let listed = orch.list_scratchpads(project_id).expect("list scratchpads");
+    let assigned = listed[0]
+        .assigned_agent
+        .as_ref()
+        .expect("agent assigned after spawn");
+    assert_eq!(assigned.process_id, agent);
+    assert_eq!(orch.agent_for_scratchpad(pad.id), Some(agent));
+
+    // Unassigning clears the link (and returns the enriched, now-empty pad).
+    let after = orch
+        .unassign_scratchpad(project_id, pad.id)
+        .expect("unassign");
+    assert!(after.assigned_agent.is_none());
+    assert!(orch.list_scratchpads(project_id).expect("list")[0]
+        .assigned_agent
+        .is_none());
+    assert_eq!(orch.agent_for_scratchpad(pad.id), None);
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawning_on_both_todo_and_scratchpad_ignores_the_scratchpad() {
+    // to-dos win: when both are passed, the scratchpad is neither assigned
+    // nor resolved (its content never entered the prompt either).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("add todo");
+    let pad = orch
+        .add_scratchpad(project_id, "User")
+        .expect("add scratchpad");
+
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![pad.id],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for todo and scratchpad");
+
+    assert_eq!(orch.agent_for_todo(todo.id), Some(agent));
+    assert_eq!(orch.agent_for_scratchpad(pad.id), None);
+    assert!(orch.list_scratchpads(project_id).expect("list")[0]
+        .assigned_agent
+        .is_none());
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawning_on_a_todo_with_a_bogus_scratchpad_still_succeeds() {
+    // Per the "ignored if a to-do is also given" contract, an
+    // invalid/deleted scratchpad id must not fail a to-do spawn.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("add todo");
+    let bogus_id = podium_core::ScratchpadId::new();
+
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![bogus_id],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for todo, ignoring the bogus scratchpad id");
+
+    assert_eq!(orch.agent_for_todo(todo.id), Some(agent));
+    assert_eq!(orch.agent_for_scratchpad(bogus_id), None);
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_an_agent_clears_its_scratchpad_assignment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let pad = orch
+        .add_scratchpad(project_id, "User")
+        .expect("add scratchpad");
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![pad.id],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for scratchpad");
+    assert_eq!(orch.agent_for_scratchpad(pad.id), Some(agent));
+
+    orch.remove_process(agent).await.expect("remove agent");
+    assert_eq!(orch.agent_for_scratchpad(pad.id), None);
+    assert!(orch.list_scratchpads(project_id).expect("list")[0]
+        .assigned_agent
+        .is_none());
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn list_scratchpads_enriches_assigned_agent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let pad = orch
+        .add_scratchpad(project_id, "User")
+        .expect("add scratchpad");
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![pad.id],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent for scratchpad");
+
+    let listed = orch.list_scratchpads(project_id).expect("list scratchpads");
+    let assigned = listed
+        .iter()
+        .find(|s| s.id == pad.id)
+        .and_then(|s| s.assigned_agent.as_ref())
+        .expect("assigned agent present");
+    assert_eq!(assigned.process_id, agent);
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_tool_accepts_scratchpad_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let a = orch.add_scratchpad(project_id, "User").expect("pad a");
+    let b = orch.add_scratchpad(project_id, "User").expect("pad b");
+
+    // Both scratchpads (with `scratchpad_id` overlapping `scratchpad_ids` to
+    // prove dedup) go to one agent.
+    let spawned = tools
+        .spawn_agent(Parameters(SpawnAgentParams {
+            project_id: project_id.to_string(),
+            prompt: None,
+            name: None,
+            adapter_id: Some("fake".to_string()),
+            todo_id: None,
+            todo_ids: None,
+            scratchpad_id: Some(a.id.to_string()),
+            scratchpad_ids: Some(vec![a.id.to_string(), b.id.to_string()]),
+            worktree: None,
+            worktree_name: None,
+            args: None,
+        }))
+        .await
+        .expect("spawn_agent over MCP");
+    let agent_process_id = serde_json::from_str::<serde_json::Value>(&first_text(&spawned))
+        .expect("process json")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // Exactly one agent was created for the two scratchpads, assigned to both.
+    let agents = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .filter(|p| matches!(p.kind, ProcessKind::Agent { .. }))
+        .count();
+    assert_eq!(agents, 1);
+    let listed = orch.list_scratchpads(project_id).expect("list scratchpads");
+    for pad in [&a, &b] {
+        let assigned = listed
+            .iter()
+            .find(|s| s.id == pad.id)
+            .and_then(|s| s.assigned_agent.as_ref())
+            .expect("assigned agent present");
+        assert_eq!(assigned.process_id.to_string(), agent_process_id);
+    }
+
+    orch.shutdown().await;
+}
+
+fn name_of_in(procs: &[podium_core::ProcessInfo], id: ProcessId) -> String {
+    procs
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.name.clone())
+        .expect("process present")
+}
+
+/// Adapter that echoes the effective command override + args into its command
+/// line, so tests can assert what the orchestrator actually planned.
+struct EchoAdapter;
+
+impl AgentAdapter for EchoAdapter {
+    fn id(&self) -> &'static str {
+        "echo"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Echo"
+    }
+
+    fn binary(&self) -> &'static str {
+        "echo-agent"
+    }
+
+    fn build_launch(&self, ctx: &AgentLaunchCtx) -> CoreResult<LaunchPlan> {
+        let bin = ctx.command_override.unwrap_or(self.binary());
+        let mut parts = vec![bin.to_string()];
+        parts.extend(ctx.extra_args.iter().cloned());
+        Ok(LaunchPlan {
+            command: parts.join(" "),
+            env: Vec::new(),
+            restart: None,
+        })
+    }
+
+    fn is_available(&self, _wsl: Option<&podium_core::platform::WslBackend>) -> bool {
+        true
+    }
+}
+
+/// A second echo-style adapter, so default-adapter selection can be observed
+/// by which binary lands in the planned command line.
+struct BetaAdapter;
+
+impl AgentAdapter for BetaAdapter {
+    fn id(&self) -> &'static str {
+        "beta"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Beta"
+    }
+
+    fn binary(&self) -> &'static str {
+        "beta-agent"
+    }
+
+    fn build_launch(&self, _ctx: &AgentLaunchCtx) -> CoreResult<LaunchPlan> {
+        Ok(LaunchPlan {
+            command: self.binary().to_string(),
+            env: Vec::new(),
+            restart: None,
+        })
+    }
+
+    fn is_available(&self, _wsl: Option<&podium_core::platform::WslBackend>) -> bool {
+        true
+    }
+}
+
+/// Which adapter binary the orchestrator planned for a spawned agent.
+fn planned_command(orch: &Orchestrator, project_id: ProjectId, id: ProcessId) -> String {
+    orch.list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.command)
+        .expect("process present")
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_spawn_uses_the_global_default_adapter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Orchestrator::new().with_adapters(AdapterRegistry::new(vec![
+        Arc::new(EchoAdapter),
+        Arc::new(BetaAdapter),
+    ]));
+    orch.set_agent_settings_path(dir.path().join("agents.json"));
+    // No project podium.yml default; the global default should decide.
+    orch.set_agent_default_adapter(Some("beta".to_string()))
+        .expect("set default adapter");
+
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let id = orch
+        .spawn_agent(
+            project_id,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+
+    assert_eq!(planned_command(&orch, project_id, id), "beta-agent");
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn project_default_adapter_overrides_the_global_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The project pins "echo"; the global default is "beta" — the project wins.
+    std::fs::write(
+        dir.path().join("podium.yml"),
+        "agents:\n  default_adapter: echo\n",
+    )
+    .expect("write podium.yml");
+    let orch = Orchestrator::new().with_adapters(AdapterRegistry::new(vec![
+        Arc::new(EchoAdapter),
+        Arc::new(BetaAdapter),
+    ]));
+    orch.set_agent_settings_path(dir.path().join("agents.json"));
+    orch.set_agent_default_adapter(Some("beta".to_string()))
+        .expect("set default adapter");
+
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let id = orch
+        .spawn_agent(
+            project_id,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+
+    assert_eq!(planned_command(&orch, project_id, id), "echo-agent");
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_applies_global_override_and_default_args() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings_file = dir.path().join("agents.json");
+    let orch = Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(EchoAdapter)]));
+    orch.set_agent_settings_path(settings_file);
+    orch.set_agent_override(
+        "echo",
+        Some("/opt/echo".to_string()),
+        vec!["--model".to_string(), "opus".to_string()],
+    )
+    .expect("set override");
+
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let id = orch
+        .spawn_agent(
+            project_id,
+            Some("echo".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+
+    let command = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.command)
+        .expect("process present");
+    assert_eq!(command, "/opt/echo --model opus");
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_args_override_replaces_global_default_args() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings_file = dir.path().join("agents.json");
+    let orch = Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(EchoAdapter)]));
+    orch.set_agent_settings_path(settings_file);
+    orch.set_agent_override(
+        "echo",
+        None,
+        vec!["--model".to_string(), "opus".to_string()],
+    )
+    .expect("set override");
+
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    // A per-session override wins over the global default args.
+    let id = orch
+        .spawn_agent(
+            project_id,
+            Some("echo".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            Some(vec!["--model".to_string(), "haiku".to_string()]),
+        )
+        .await
+        .expect("spawn agent");
+
+    let command = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.command)
+        .expect("process present");
+    assert_eq!(command, "echo-agent --model haiku");
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_tool_args_become_the_launch_args_override() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(EchoAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    tools
+        .spawn_agent(Parameters(SpawnAgentParams {
+            project_id: project_id.to_string(),
+            prompt: None,
+            name: None,
+            adapter_id: Some("echo".to_string()),
+            todo_id: None,
+            todo_ids: None,
+            scratchpad_id: None,
+            scratchpad_ids: None,
+            worktree: None,
+            worktree_name: None,
+            args: Some(vec!["--model".to_string(), "opus".to_string()]),
+        }))
+        .await
+        .expect("spawn_agent over MCP");
+
+    let id = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| matches!(p.kind, ProcessKind::Agent { .. }))
+        .map(|p| p.id)
+        .expect("agent process");
+    assert_eq!(
+        planned_command(&orch, project_id, id),
+        "echo-agent --model opus",
+        "the args param becomes this spawn's args_override"
+    );
+
+    orch.shutdown().await;
+}
+
+/// A throwaway git repo with one commit, identity pinned so commits work on
+/// machines without global git config.
+fn init_git_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.path().join("README.md"), "sample\n").expect("write file");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_tools_round_trip_create_list_remove() {
+    let dir = init_git_repo();
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    // The tool itself wants to know who calls: `job_tools.rs` has it over HTTP.
+    let created = orch
+        .create_worktree(project_id, "Fix Login", None)
+        .expect("create a worktree");
+    let created_json = serde_json::to_value(&created).expect("worktree json");
+    assert_eq!(created_json["name"], "fix-login");
+    assert_eq!(created_json["branch"], "podium/fix-login");
+    assert_eq!(created_json["inUse"], false);
+
+    let listed = tools
+        .list_worktrees(Parameters(ListWorktreesParams {
+            project_id: project_id.to_string(),
+        }))
+        .await
+        .expect("list_worktrees over MCP");
+    let listed_json =
+        serde_json::from_str::<serde_json::Value>(&first_text(&listed)).expect("list json");
+    let names: Vec<&str> = listed_json
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|w| w["name"].as_str())
+        .collect();
+    assert_eq!(names, ["fix-login"]);
+
+    tools
+        .remove_worktree(Parameters(RemoveWorktreeParams {
+            project_id: project_id.to_string(),
+            name: "fix-login".to_string(),
+            force: None,
+        }))
+        .await
+        .expect("remove_worktree over MCP");
+    let listed = tools
+        .list_worktrees(Parameters(ListWorktreesParams {
+            project_id: project_id.to_string(),
+        }))
+        .await
+        .expect("list after remove");
+    let listed_json =
+        serde_json::from_str::<serde_json::Value>(&first_text(&listed)).expect("list json");
+    assert!(listed_json.as_array().expect("array").is_empty());
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_with_worktree_does_not_create_one() {
+    let dir = init_git_repo();
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let spawned = tools
+        .spawn_agent(Parameters(SpawnAgentParams {
+            project_id: project_id.to_string(),
+            prompt: None,
+            name: Some("isolated work".to_string()),
+            adapter_id: Some("fake".to_string()),
+            todo_id: None,
+            todo_ids: None,
+            scratchpad_id: None,
+            scratchpad_ids: None,
+            worktree: Some(true),
+            worktree_name: Some("isolated work".to_string()),
+            args: None,
+        }))
+        .await
+        .expect("spawn_agent with worktree over MCP");
+    let snapshot =
+        serde_json::from_str::<serde_json::Value>(&first_text(&spawned)).expect("process json");
+    // The worktree is the agent's job now: it starts in the project root and
+    // is only told to create one, so Podium made nothing up front.
+    assert!(snapshot["worktree"].is_null());
+    let listed = tools
+        .list_worktrees(Parameters(ListWorktreesParams {
+            project_id: project_id.to_string(),
+        }))
+        .await
+        .expect("list_worktrees over MCP");
+    let listed_json =
+        serde_json::from_str::<serde_json::Value>(&first_text(&listed)).expect("list json");
+    assert!(listed_json.as_array().expect("array").is_empty());
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_agent_with_worktree_works_on_a_non_git_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+
+    // Nothing git-related happens at spawn any more, so a non-git project no
+    // longer fails: the agent gets the instruction and can refuse/adapt.
+    orch.spawn_agent(
+        project_id,
+        Some("fake".to_string()),
+        None,
+        None,
+        vec![],
+        vec![],
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("worktree spawn on a non-git project still spawns");
+    assert_eq!(orch.list_processes(Some(project_id)).len(), 1);
+
+    orch.shutdown().await;
+}
+
+// `sleep` has no `cmd.exe` builtin equivalent, so this "busy" terminal
+// process would exit almost instantly on Windows instead of holding the
+// worktree open for the removal check.
+#[cfg_attr(windows, ignore = "`sleep` has no cmd.exe equivalent")]
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_worktree_is_refused_while_a_process_runs_in_it() {
+    let dir = init_git_repo();
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+
+    let wt = orch
+        .create_worktree(project_id, "busy", None)
+        .expect("create worktree");
+    let pid = orch
+        .add_process(
+            project_id,
+            ProcessSpec {
+                name: "busy-shell".to_string(),
+                command: "sleep 30".to_string(),
+                cwd: wt.path.clone(),
+                env: Vec::new(),
+                kind: ProcessKind::Terminal,
+                restart_policy: RestartPolicy::Never,
+                color: None,
+            },
+        )
+        .await
+        .expect("add process");
+    orch.start_process(pid).await.expect("start process");
+    let info = orch
+        .list_processes(Some(project_id))
+        .into_iter()
+        .find(|p| p.id == pid)
+        .expect("process listed");
+    assert_eq!(info.worktree.as_deref(), Some("busy"));
+
+    let err = orch
+        .remove_worktree(project_id, "busy", false)
+        .expect_err("removal must be refused while a process runs in it");
+    assert!(matches!(err, CoreError::WorktreeInUse), "got: {err}");
+
+    // Once the process is gone, removal succeeds.
+    orch.remove_process(pid).await.expect("remove process");
+    orch.remove_worktree(project_id, "busy", false)
+        .expect("remove worktree after the process stopped");
+
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn assign_todo_is_blocked_when_already_owned_by_another_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(FakeAgentAdapter)])),
+    );
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+
+    let spawn_bare = || {
+        orch.spawn_agent(
+            project_id,
+            Some("fake".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+    };
+    let first = spawn_bare().await.expect("spawn first agent");
+    let second = spawn_bare().await.expect("spawn second agent");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("todo");
+    let todo2 = orch
+        .add_todo(project_id, "write tests", None)
+        .expect("todo2");
+
+    let claim = |todo_id: TodoId, process_id: ProcessId| {
+        tools.assign_todo(Parameters(AssignTodoParams {
+            project_id: project_id.to_string(),
+            todo_id: todo_id.to_string(),
+            process_id: process_id.to_string(),
+        }))
+    };
+
+    // First session claims it; re-claiming your own is idempotent (allowed).
+    claim(todo.id, first).await.expect("first claim");
+    claim(todo.id, first)
+        .await
+        .expect("re-claiming your own is idempotent");
+    // A different live session cannot steal it.
+    assert!(
+        claim(todo.id, second).await.is_err(),
+        "a second session must not steal an owned to-do"
+    );
+    assert_eq!(orch.agent_for_todo(todo.id), Some(first));
+
+    // Two concurrent sessions get distinct colours (the palette avoids reusing
+    // a colour a live agent already holds). Colours live on the assignment.
+    claim(todo2.id, second).await.expect("second claims todo2");
+    let listed = orch.list_todos(project_id).expect("list");
+    let color_of = |tid: TodoId| {
+        listed
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.assigned_agent.as_ref())
+            .and_then(|a| a.color.clone())
+    };
+    let c1 = color_of(todo.id);
+    let c2 = color_of(todo2.id);
+    assert!(c1.is_some() && c2.is_some(), "both carry a colour");
+    assert_ne!(c1, c2, "concurrent sessions get distinct colours");
+
+    orch.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// The personal assistant's endpoint and its autonomy gate
+// ---------------------------------------------------------------------------
+
+fn tools_call_request(id: u64, name: &str, arguments: serde_json::Value) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    })
+    .to_string()
+}
+
+/// Open an MCP session on `path` (initialize + initialized) and return its id.
+async fn open_session(server: &McpServer, path: &str) -> String {
+    let (status, response) =
+        http_post_path(server.url(), path, Some(server.token()), None, INITIALIZE).await;
+    assert_eq!(status, 200, "initialize on {path}: {response}");
+    let session_id = extract_session_id(&response);
+    let (status, _) = http_post_path(
+        server.url(),
+        path,
+        Some(server.token()),
+        Some(&session_id),
+        INITIALIZED,
+    )
+    .await;
+    assert_eq!(status, 202);
+    session_id
+}
+
+/// Agent whose restart resumes its session when the CLI "has a transcript"
+/// for it — `stored` names the one session id that does.
+struct ResumableAdapter {
+    stored: std::sync::Mutex<Option<String>>,
+}
+
+impl ResumableAdapter {
+    fn store(&self, session_id: Option<&str>) {
+        *self.stored.lock().expect("lock") = session_id.map(str::to_string);
+    }
+}
+
+impl AgentAdapter for ResumableAdapter {
+    fn id(&self) -> &'static str {
+        "resumable"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Resumable"
+    }
+
+    fn binary(&self) -> &'static str {
+        "resumable-agent"
+    }
+
+    fn build_launch(&self, ctx: &AgentLaunchCtx) -> CoreResult<LaunchPlan> {
+        // Each launch prints its session flag and id as `<flag><id>`, so the
+        // test can tell which command ran and on which session.
+        let restart = RestartCommands {
+            bin: "printf '<%s>'".to_string(),
+            prompt: Some("launch".to_string()),
+            tail: "; sleep 30".to_string(),
+            tail_on_job: None,
+            new_flag: "--session-id",
+            resume_flag: "--resume",
+        };
+        Ok(LaunchPlan {
+            command: restart.fresh(&ctx.process_id.to_string()),
+            env: Vec::new(),
+            restart: Some(restart),
+        })
+    }
+
+    fn session_exists(
+        &self,
+        session_id: &str,
+        _wsl: Option<&podium_core::platform::WslBackend>,
+    ) -> bool {
+        self.stored.lock().expect("lock").as_deref() == Some(session_id)
+    }
+
+    fn is_available(&self, _wsl: Option<&podium_core::platform::WslBackend>) -> bool {
+        true
+    }
+}
+
+/// Wait until the latest `<flag><session id>` launch line printed by
+/// `ResumableAdapter` satisfies `done`, and return it.
+async fn wait_for_launch(
+    orch: &Orchestrator,
+    id: ProcessId,
+    done: impl Fn(&str, &str) -> bool,
+) -> (String, String) {
+    let mut last = (String::new(), String::new());
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        let out = orch.tail_text(id, 4096).await.expect("tail");
+        if let Some(at) = out.rfind("<--") {
+            let mut parts = out[at + 1..].split('>');
+            let flag = parts.next().unwrap_or("").to_string();
+            let session = parts.next().unwrap_or("").trim_start_matches('<');
+            last = (flag, session.to_string());
+            // A whole UUID, so a half-flushed line is never taken.
+            if last.1.len() == 36 && done(&last.0, &last.1) {
+                return last;
+            }
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("launch never matched, last saw {last:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_loses_a_race_does_not_change_the_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = Arc::new(ResumableAdapter {
+        stored: std::sync::Mutex::new(None),
+    });
+    let orch = Orchestrator::new().with_adapters(AdapterRegistry::new(vec![adapter.clone()]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("resumable".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn");
+    let pid = agent.to_string();
+    wait_for_launch(&orch, agent, |flag, id| flag == "--session-id" && id == pid).await;
+    orch.stop_process(agent).await.expect("stop");
+    wait_for_exit(&orch, agent).await;
+
+    // Two starts at once, both picking a fresh session: one runs, the other
+    // is refused — and must not leave its own, never-launched id behind.
+    let (a, b) = tokio::join!(orch.start_process(agent), orch.start_process(agent));
+    assert!(
+        a.is_ok() != b.is_ok(),
+        "exactly one start wins: {a:?} {b:?}"
+    );
+    let (_, running) =
+        wait_for_launch(&orch, agent, |flag, id| flag == "--session-id" && id != pid).await;
+
+    // The session that actually ran is the one the next restart resumes.
+    adapter.store(Some(&running));
+    orch.restart_process(agent).await.expect("restart");
+    wait_for_launch(&orch, agent, |flag, id| flag == "--resume" && id == running).await;
+
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_agent_takes_its_old_colour_back_while_it_is_free() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orch =
+        Orchestrator::new().with_adapters(AdapterRegistry::new(vec![Arc::new(ResumableAdapter {
+            stored: std::sync::Mutex::new(None),
+        })]));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let spawn = || {
+        orch.spawn_agent(
+            project_id,
+            Some("resumable".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+    };
+    let color = |id: ProcessId| {
+        orch.list_processes(Some(project_id))
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.color)
+    };
+    // `other` takes the palette's first colour, `agent` the second.
+    let other = spawn().await.expect("spawn other");
+    let agent = spawn().await.expect("spawn agent");
+    let own = color(agent).expect("coloured");
+    assert_ne!(Some(own.clone()), color(other));
+
+    // With both stopped, the first colour is free again — but `agent` takes
+    // its own back rather than whichever comes first in the palette.
+    for id in [other, agent] {
+        orch.stop_process(id).await.expect("stop");
+        wait_for_exit(&orch, id).await;
+    }
+    orch.start_process(agent).await.expect("restart");
+    assert_eq!(color(agent), Some(own));
+
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_agent_keeps_its_colour_and_a_restart_reuses_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = Arc::new(ResumableAdapter {
+        stored: std::sync::Mutex::new(None),
+    });
+    let orch =
+        Arc::new(Orchestrator::new().with_adapters(AdapterRegistry::new(vec![adapter.clone()])));
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let todo = orch
+        .add_todo(project_id, "wire up OAuth", None)
+        .expect("todo");
+    let agent = orch
+        .spawn_agent(
+            project_id,
+            Some("resumable".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn");
+    let process = |orch: &Orchestrator| {
+        orch.list_processes(Some(project_id))
+            .into_iter()
+            .find(|p| p.id == agent)
+            .expect("listed")
+    };
+    let todo_owner = |orch: &Orchestrator| {
+        orch.list_todos(project_id)
+            .expect("list")
+            .into_iter()
+            .find(|t| t.id == todo.id)
+            .and_then(|t| t.assigned_agent)
+    };
+    let pid = agent.to_string();
+    wait_for_launch(&orch, agent, |flag, id| flag == "--session-id" && id == pid).await;
+    let first = process(&orch).color.expect("a live agent has a colour");
+    assert_eq!(todo_owner(&orch).and_then(|a| a.color), Some(first.clone()));
+    assert!(todo_owner(&orch).expect("owned").active);
+
+    // Stopped: the agent and its to-do keep the colour, the link stays.
+    orch.stop_process(agent).await.expect("stop");
+    wait_for_exit(&orch, agent).await;
+    assert_eq!(process(&orch).color, Some(first.clone()));
+    let owner = todo_owner(&orch).expect("the to-do is still linked");
+    assert_eq!(owner.process_id, agent);
+    assert_eq!(owner.color, Some(first.clone()));
+    assert!(!owner.active, "a stopped agent no longer owns the to-do");
+    // …and the MCP listing says so, so an agent reading it knows too.
+    let listed = PodiumTools::new(Arc::clone(&orch))
+        .list_todos(Parameters(ListTodosParams {
+            project_id: project_id.to_string(),
+            todo_id: None,
+            include_archived: None,
+        }))
+        .await
+        .expect("list_todos");
+    let listed = first_text(&listed);
+    assert!(listed.contains("\"active\": false"), "{listed:?}");
+
+    // A second agent spawns meanwhile: the stopped one reserves no colour, so
+    // it takes the first colour too, and the restart still reuses it.
+    orch.spawn_agent(
+        project_id,
+        Some("resumable".to_string()),
+        None,
+        None,
+        vec![],
+        vec![],
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("spawn second");
+
+    // No stored session found: the restart starts a fresh session under a
+    // new id (never the process id again, which the CLI may still know).
+    orch.restart_process(agent).await.expect("restart");
+    let (_, fresh_id) =
+        wait_for_launch(&orch, agent, |flag, id| flag == "--session-id" && id != pid).await;
+    let restarted = process(&orch);
+    assert!(
+        restarted.command.contains(&pid),
+        "spec.command is never swapped: {}",
+        restarted.command
+    );
+    assert_eq!(restarted.color, Some(first.clone()));
+    assert_eq!(todo_owner(&orch).and_then(|a| a.color), Some(first.clone()));
+
+    // Once the CLI stored that new session, the next restart resumes it —
+    // the fresh restart did not make the agent non-resumable.
+    adapter.store(Some(&fresh_id));
+    orch.restart_process(agent).await.expect("restart again");
+    wait_for_launch(&orch, agent, |flag, id| {
+        flag == "--resume" && id == fresh_id
+    })
+    .await;
+    assert_eq!(process(&orch).color, Some(first));
+
+    // The transcript is gone again: the choice is made per start, so the
+    // next restart is fresh (on yet another id) rather than a `--resume`
+    // that can only fail.
+    adapter.store(None);
+    orch.restart_process(agent)
+        .await
+        .expect("restart a third time");
+    wait_for_launch(&orch, agent, |flag, id| {
+        flag == "--session-id" && id != pid && id != fresh_id
+    })
+    .await;
+
+    orch.stop_process(agent).await.expect("stop again");
+    wait_for_exit(&orch, agent).await;
+    // A link to a stopped agent does not block another agent from claiming
+    // the to-do.
+    let claimer = orch
+        .spawn_agent(
+            project_id,
+            Some("resumable".to_string()),
+            None,
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn claimer");
+    orch.assign_todo(project_id, todo.id, claimer)
+        .expect("a stopped owner can be taken over");
+
+    // Spawning on a to-do whose owner has stopped hands it to the new agent.
+    orch.stop_process(claimer).await.expect("stop claimer");
+    wait_for_exit(&orch, claimer).await;
+    assert!(!todo_owner(&orch).expect("still linked").active);
+    let successor = orch
+        .spawn_agent(
+            project_id,
+            Some("resumable".to_string()),
+            None,
+            None,
+            vec![todo.id],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn on the to-do");
+    let owner = todo_owner(&orch).expect("owned");
+    assert_eq!(owner.process_id, successor);
+    assert!(owner.active);
+    orch.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_tools_read_the_cache_and_refuse_bad_moves() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = tempfile::tempdir().expect("tempdir");
+    let orch = Arc::new(Orchestrator::new());
+    let project_id = orch
+        .open_project(dir.path().to_path_buf())
+        .await
+        .expect("open project");
+    let tools = PodiumTools::new(Arc::clone(&orch));
+    let get = |refresh: bool| GetBoardParams {
+        project_id: project_id.to_string(),
+        mine: None,
+        refresh: Some(refresh),
+    };
+    let mv = |kind: &str, number: u64, column: &str| MoveBoardItemParams {
+        project_id: project_id.to_string(),
+        kind: kind.to_string(),
+        number,
+        column: column.to_string(),
+    };
+
+    // Nothing cached: a move is refused, and with no setup in Settings →
+    // Issues there is no board at all (nothing is fetched).
+    let err = tools
+        .move_board_item(Parameters(mv("issue", 1, "done")))
+        .await
+        .expect_err("no cached board");
+    assert!(err.message.contains("Refresh the board first"), "{err:?}");
+    let err = tools
+        .get_board(Parameters(get(false)))
+        .await
+        .expect_err("no setup");
+    assert!(err.message.contains("No Git board is set up"), "{err:?}");
+
+    // Seed the on-disk cache for this project (fictitious board).
+    let root = orch.list_projects()[0].root.clone();
+    let item = |kind: &str, number: u64, column: &str| {
+        serde_json::json!({
+            "kind": kind, "number": number, "title": format!("card {number}"),
+            "url": format!("https://git.example.test/grp/proj/-/{number}"),
+            "body": "long description", "labels": ["bug"], "updatedAt": "2026-09-01T10:00:00Z",
+            "column": column, "draft": false, "author": "sam",
+            "movable": !(kind == "pr" && column == "done")
+        })
+    };
+    let col = |id: &str, accepts: &[&str]| serde_json::json!({"id": id, "title": id, "color": null, "accepts": accepts});
+    let board = serde_json::json!({
+        "provider": "gitlab",
+        "items": [item("issue", 1, "open"), item("pr", 2, "done")],
+        "columns": [col("open", &["issue"]), col("label:doing", &["issue", "pr"]),
+                    col("review", &["pr"]), col("done", &["issue"])],
+        "source": "Development", "hint": null, "prCounts": {"open": null, "merged": null}
+    });
+    let cached = serde_json::json!({
+        root.to_string_lossy(): {"all": {"board": board, "fetchedAt": chrono::Utc::now().to_rfc3339()}}
+    });
+    let path = data.path().join("boards.json");
+    std::fs::write(&path, cached.to_string()).expect("write boards.json");
+    orch.set_boards_path(path);
+
+    // Fresh cache: served without a fetch, no bodies, drop rules included.
+    let got = tools
+        .get_board(Parameters(get(false)))
+        .await
+        .expect("get_board from cache");
+    let json: serde_json::Value = serde_json::from_str(&first_text(&got)).expect("board json");
+    assert_eq!(json["provider"], "gitlab");
+    assert_eq!(json["source"], "Development");
+    assert_eq!(
+        json["columns"][1]["accepts"],
+        serde_json::json!(["issue", "pr"])
+    );
+    assert_eq!(json["items"][0]["movable"], true);
+    assert_eq!(json["items"][1]["movable"], false);
+    assert!(json["items"][0].get("body").is_none());
+    assert_eq!(json["items"][1]["column"], "done");
+    // `mine` is a separate scope: nothing cached there, so it fetches (and fails).
+    let err = tools
+        .get_board(Parameters(GetBoardParams {
+            project_id: project_id.to_string(),
+            mine: Some(true),
+            refresh: None,
+        }))
+        .await
+        .expect_err("mine scope not cached");
+    assert!(err.message.contains("No Git board is set up"), "{err:?}");
+
+    // Refusals happen before anything remote is touched.
+    for (kind, number, column, want) in [
+        ("pr", 2, "label:doing", "merged"),
+        ("issue", 1, "review", "does not accept"),
+        ("issue", 1, "nowhere", "Unknown column"),
+        ("issue", 9, "done", "not on the board"),
+    ] {
+        let err = tools
+            .move_board_item(Parameters(mv(kind, number, column)))
+            .await
+            .expect_err("refused");
+        assert!(err.message.contains(want), "{want}: {err:?}");
+    }
+    let err = tools
+        .move_board_item(Parameters(mv("epic", 1, "done")))
+        .await
+        .expect_err("bad kind");
+    assert!(err.message.contains("invalid kind"), "{err:?}");
+    // Already there: a no-op success, nothing remote touched (with no setup,
+    // any platform call would fail).
+    tools
+        .move_board_item(Parameters(mv("issue", 1, "open")))
+        .await
+        .expect("no-op move");
+
+    // A stale scope does not decide the move: `mine` (an hour old) still has
+    // #1 closed, the freshly fetched `all` has it open again. The move to
+    // Open goes by `all` — already there, so a no-op rather than a reopen
+    // (which would hit the platform and fail here), and `mine` catches up.
+    let stale = chrono::Utc::now() - chrono::Duration::hours(1);
+    let mut closed = board.clone();
+    closed["items"][0]["column"] = "done".into();
+    let cached = serde_json::json!({
+        root.to_string_lossy(): {
+            "mine": {"board": closed, "fetchedAt": stale.to_rfc3339()},
+            "all": {"board": board, "fetchedAt": chrono::Utc::now().to_rfc3339()}
+        }
+    });
+    let path = data.path().join("boards-scopes.json");
+    std::fs::write(&path, cached.to_string()).expect("write boards.json");
+    orch.set_boards_path(path);
+    tools
+        .move_board_item(Parameters(mv("issue", 1, "open")))
+        .await
+        .expect("decided by the fresher scope");
+    let mine = orch
+        .cached_issue_board(project_id, true)
+        .expect("cached")
+        .expect("mine scope");
+    assert_eq!(mine.board.items[0].column, "open");
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Sub-agent launches by task: one starting with "crash" exits 3 at once, one
+/// starting with "trust" shows Claude Code's folder-trust dialog (its 2.1.301
+/// labels) and waits for an answer on stdin — "trust-and-ask" with a
+/// permission prompt below it — and anything else sleeps. Records each
+/// launch's kind and args.
+/// One launch as [`TaskScriptAdapter`] saw it: kind, args, caller key.
+type TaskLaunch = (Option<SubagentKind>, Vec<String>, Option<String>);
+
+#[derive(Default)]
+struct TaskScriptAdapter {
+    launches: std::sync::Mutex<Vec<TaskLaunch>>,
+}
+
+impl AgentAdapter for TaskScriptAdapter {
+    fn id(&self) -> &'static str {
+        "taskfake"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Task fake"
+    }
+
+    fn binary(&self) -> &'static str {
+        "taskfake"
+    }
+
+    fn build_launch(&self, ctx: &AgentLaunchCtx) -> CoreResult<LaunchPlan> {
+        self.launches.lock().unwrap().push((
+            ctx.subagent,
+            ctx.extra_args.to_vec(),
+            ctx.caller_key.map(str::to_string),
+        ));
+        let task = ctx.prompt.unwrap_or("");
+        let command = if task.starts_with("crash") {
+            "exit 3"
+        } else if task.starts_with("trust-and-ask") {
+            r#"printf 'Quick safety check: Is this a project you created or one you trust?\n> No, exit\n  Yes, I trust this folder\nBash command\n  rm -rf build\nDo you want to proceed?\n'; read -r answer; echo "typed:$answer"; sleep 30"#
+        } else if task.starts_with("trust") {
+            r#"printf 'Quick safety check: Is this a project you created or one you trust?\n> No, exit\n  Yes, I trust this folder\n'; read -r answer; echo "typed:$answer"; sleep 30"#
+        } else {
+            "sleep 30"
+        };
+        Ok(LaunchPlan {
+            command: command.to_string(),
+            env: Vec::new(),
+            restart: None,
+        })
+    }
+
+    fn is_available(&self, _wsl: Option<&podium_core::platform::WslBackend>) -> bool {
+        true
+    }
+}
+
+/// Millisecond sub-agent timings on [`TaskScriptAdapter`].
+fn fast_subagents() -> SubagentConfig {
+    SubagentConfig {
+        linger: Duration::from_secs(60),
+        report_grace: Duration::from_millis(50),
+        tick: Duration::from_millis(20),
+        trust_window: TEST_TIMEOUT,
+        adapter_id: "taskfake".to_string(),
+        ..SubagentConfig::default()
+    }
+}
+
+/// An orchestrator able to run sub-agents, its MCP server, and the adapter.
+async fn subagent_server(
+    dir: &std::path::Path,
+) -> (Arc<Orchestrator>, McpServer, Arc<TaskScriptAdapter>) {
+    let adapter = Arc::new(TaskScriptAdapter::default());
+    let orch = Arc::new(
+        Orchestrator::new()
+            .with_adapters(AdapterRegistry::new(vec![adapter.clone()]))
+            .with_subagent_config(fast_subagents()),
+    );
+    orch.set_assistant_workspace(dir.join("assistant-workspace"))
+        .expect("assistant workspace");
+    let server = mcp::start(Arc::clone(&orch), dir.join("mcp"))
+        .await
+        .expect("mcp server starts");
+    (orch, server, adapter)
+}
+
+/// A helper on a job of its own.
+async fn start_helper(orch: &Orchestrator, kind: SubagentKind, task: &str) -> SubagentSpawned {
+    let job = orch
+        .job_create("A sample request", None, JobOrigin::You, Vec::new())
+        .await
+        .expect("create job");
+    let on = OnJob {
+        job: job.id,
+        session: None,
+        color: None,
+    };
+    let spawned = orch
+        .start_subagent(kind, task, Some("helper".to_string()), on)
+        .await
+        .expect("start helper");
+    let agent = JobAgent {
+        process_id: Some(spawned.process_id),
+        session_id: None,
+        name: "helper".to_string(),
+        color: None,
+    };
+    orch.job_set_agent(job.id, agent).expect("link");
+    spawned
+}
+
+fn subagent_phase(orch: &Orchestrator, id: ProcessId) -> Option<SubagentPhase> {
+    orch.helpers()
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.phase)
+}
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    timeout(TEST_TIMEOUT, async {
+        while !cond() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// The names `tools/list` returns on `path`.
+async fn listed_tools(server: &McpServer, path: &str, session: &str) -> Vec<String> {
+    let (status, response) = http_post_path(
+        server.url(),
+        path,
+        Some(server.token()),
+        Some(session),
+        &tools_list_request(9),
+    )
+    .await;
+    assert_eq!(status, 200);
+    extract_json_body(&response)["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fifth_sub_agent_is_queued_and_starts_when_one_of_the_four_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, server, _) = subagent_server(dir.path()).await;
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let task = format!("check repository {n}");
+        let spawned = start_helper(&orch, SubagentKind::Full, &task).await;
+        let expected = if n < 4 {
+            SubagentPhase::Running
+        } else {
+            SubagentPhase::Queued
+        };
+        assert_eq!(spawned.state, expected, "sub-agent {n}");
+        ids.push(spawned.process_id);
+    }
+    let fifth = ids[4];
+    assert_eq!(subagent_phase(&orch, fifth), Some(SubagentPhase::Queued));
+    // A queued one is work the user asked for: the quit guard counts it.
+    assert!(orch.has_active_agents_or_terminals());
+
+    // One of the four reports back: its slot goes to the fifth.
+    orch.report_subagent_result(ids[1], "Repository 1 is clean.")
+        .await
+        .expect("report");
+    assert_eq!(subagent_phase(&orch, ids[1]), Some(SubagentPhase::Done));
+    wait_for("the fifth to start", || {
+        subagent_phase(&orch, fifth) == Some(SubagentPhase::Running)
+            && matches!(
+                orch.process_info(fifth).map(|p| p.status),
+                Some(ProcessStatus::Running { .. })
+            )
+    })
+    .await;
+    assert_eq!(
+        orch.helpers()
+            .iter()
+            .filter(|s| s.phase == SubagentPhase::Running)
+            .count(),
+        4
+    );
+
+    server.stop();
+    orch.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_agent_on_the_folder_trust_dialog_is_reported_and_never_answered() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, server, _) = subagent_server(dir.path()).await;
+    let id = start_helper(&orch, SubagentKind::Lookup, "trust me")
+        .await
+        .process_id;
+    // Flagged as waiting on the user, like a prompt seen on screen…
+    wait_for("the trust dialog to be reported", || {
+        orch.agents_awaiting_input().contains_key(&id)
+    })
+    .await;
+    // …and nothing was typed into it: the fake's `read` still waits.
+    sleep(Duration::from_millis(500)).await;
+    let out = orch.tail_text(id, 4096).await.expect("tail");
+    assert!(!out.contains("typed:"), "{out}");
+    assert_eq!(subagent_phase(&orch, id), Some(SubagentPhase::Running));
+
+    server.stop();
+    orch.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_prompt_beside_the_trust_words_is_not_reported_as_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, server, _) = subagent_server(dir.path()).await;
+    let id = start_helper(&orch, SubagentKind::Full, "trust-and-ask")
+        .await
+        .process_id;
+    timeout(TEST_TIMEOUT, async {
+        while !orch
+            .tail_text(id, 4096)
+            .await
+            .expect("tail")
+            .contains("Do you want to proceed")
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the prompt is drawn");
+    // Some looks at it later (one every 200 ms).
+    sleep(Duration::from_secs(1)).await;
+    assert!(!orch.agents_awaiting_input().contains_key(&id));
+    let out = orch.tail_text(id, 4096).await.expect("tail");
+    assert!(!out.contains("typed:"), "nothing typed: {out}");
+
+    server.stop();
+    orch.shutdown().await;
+}
+
+/// One tools/call over `path`, as the sub-agent holding `caller_key` (or as
+/// nobody in particular): the JSON-RPC body.
+async fn call_as(
+    server: &McpServer,
+    path: &str,
+    session: &str,
+    caller_key: Option<&str>,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let (status, response) = http_post_inner(
+        server.url(),
+        path,
+        Some(server.token()),
+        Some(session),
+        caller_key,
+        &tools_call_request(30, name, arguments),
+    )
+    .await;
+    assert_eq!(status, 200, "{name} on {path}: {response}");
+    extract_json_body(&response)
+}
+
+fn refusal(body: &serde_json::Value) -> String {
+    body["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a refusal, got {body}"))
+        .to_string()
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lookup_route_serves_only_reads_and_the_callers_own_job() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, server, adapter) = subagent_server(dir.path()).await;
+    let id = start_helper(&orch, SubagentKind::Lookup, "look it up")
+        .await
+        .process_id;
+    let key = adapter.launches.lock().unwrap()[0]
+        .2
+        .clone()
+        .expect("a sub-agent has a caller key");
+    let other = start_helper(&orch, SubagentKind::Lookup, "another one")
+        .await
+        .process_id;
+    let lookup = open_session(&server, LOOKUP_PATH).await;
+
+    let mut listed = listed_tools(&server, LOOKUP_PATH, &lookup).await;
+    listed.sort();
+    let mut expected = vec![
+        "get_board",
+        "get_process_output",
+        "get_process_status",
+        "list_processes",
+        "list_projects",
+        "list_scratchpads",
+        "list_todos",
+        "list_worktrees",
+    ];
+    // Without its key, so without the tools for its job.
+    expected.sort_unstable();
+    assert_eq!(listed, expected);
+
+    // Anything else is refused before it runs, hidden or not.
+    for (tool, args) in [
+        (
+            "stop_process",
+            serde_json::json!({ "process_id": other.to_string() }),
+        ),
+        (
+            "add_todo",
+            serde_json::json!({ "project_id": ProjectId::new().to_string(), "text": "x" }),
+        ),
+        (
+            "spawn_agent",
+            serde_json::json!({ "project_id": ProjectId::new().to_string() }),
+        ),
+    ] {
+        let body = call_as(&server, LOOKUP_PATH, &lookup, Some(&key), tool, args).await;
+        assert!(
+            refusal(&body).contains("not available to a lookup"),
+            "{tool}: {body}"
+        );
+    }
+    assert_eq!(subagent_phase(&orch, other), Some(SubagentPhase::Running));
+
+    // A result from nobody in particular lands nowhere…
+    let done = serde_json::json!({ "result": "Found it." });
+    let hand_in = async |caller| {
+        call_as(
+            &server,
+            LOOKUP_PATH,
+            &lookup,
+            caller,
+            "job_done",
+            done.clone(),
+        )
+        .await
+    };
+    let body = hand_in(None).await;
+    assert!(refusal(&body).contains("not on a job"), "{body}");
+    assert_eq!(subagent_phase(&orch, id), Some(SubagentPhase::Running));
+    // …its own ends it done, and no other.
+    let body = hand_in(Some(&key)).await;
+    assert!(body.get("error").is_none(), "{body}");
+    assert_eq!(subagent_phase(&orch, other), Some(SubagentPhase::Running));
+    assert_eq!(subagent_phase(&orch, id), Some(SubagentPhase::Done));
+
+    server.stop();
+    orch.shutdown().await;
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "spawns a fake agent binary; see FakeAgentAdapter's comment"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_stop_a_helper() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, server, adapter) = subagent_server(dir.path()).await;
+    let id = start_helper(&orch, SubagentKind::Full, "a long check")
+        .await
+        .process_id;
+    let key = adapter.launches.lock().unwrap()[0]
+        .2
+        .clone()
+        .expect("a sub-agent has a caller key");
+    let agent = open_session(&server, "/mcp").await;
+    let process = serde_json::json!({ "process_id": id.to_string() });
+
+    // Without its key: no stop.
+    let body = call_as(
+        &server,
+        "/mcp",
+        &agent,
+        None,
+        "stop_process",
+        process.clone(),
+    )
+    .await;
+    assert!(
+        refusal(&body).contains("stopped by Podium or the user"),
+        "{body}"
+    );
+    assert_eq!(subagent_phase(&orch, id), Some(SubagentPhase::Running));
+
+    // The sub-agent itself may stop itself.
+    let body = call_as(&server, "/mcp", &agent, Some(&key), "stop_process", process).await;
+    assert!(body.get("error").is_none(), "{body}");
+    wait_for("it to stop", || {
+        subagent_phase(&orch, id) == Some(SubagentPhase::Stopped)
+    })
+    .await;
+
+    server.stop();
+    orch.shutdown().await;
+}

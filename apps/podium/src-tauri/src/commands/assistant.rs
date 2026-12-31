@@ -1,0 +1,178 @@
+//! Assistant commands: its settings (start at once or ask, on or off,
+//! notifications, the routine check of Slack and Teams, trusted colleagues),
+//! the user's rules, and the agents without a project
+//! (the list). Changes stream back as global `assistant:event` events (see
+//! `events.rs`). The jobs have commands of their own (`jobs.rs`).
+
+use tauri::State;
+
+use uuid::Uuid;
+
+use podium_core::assistant::{AssistantPolling, SweepScope};
+use podium_core::{AutonomyMode, Colleagues, JobId, JobProject, Rule, Rules, SubagentInfo};
+
+use crate::error::IpcError;
+use crate::state::AppState;
+
+/// The assistant's sub-agents, oldest first: queued, running, and ended ones
+/// still lingering. Changes stream as `assistant:event` `subagentsChanged`.
+#[tauri::command]
+pub async fn assistant_subagents_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<SubagentInfo>, IpcError> {
+    Ok(state.orchestrator.helpers())
+}
+
+/// The user's rules (Settings → Assistant → Rules).
+#[tauri::command]
+pub async fn rules_list(state: State<'_, AppState>) -> Result<Rules, IpcError> {
+    Ok(state.orchestrator.rules().list())
+}
+
+#[tauri::command]
+pub async fn rule_add(
+    state: State<'_, AppState>,
+    text: String,
+    project: Option<JobProject>,
+) -> Result<Rules, IpcError> {
+    Ok(state.orchestrator.rules().add(&text, project)?)
+}
+
+/// Change a rule, or bring a removed one back at `at`.
+#[tauri::command]
+pub async fn rule_put(
+    state: State<'_, AppState>,
+    rule: Rule,
+    at: usize,
+) -> Result<Rules, IpcError> {
+    Ok(state.orchestrator.rules().put(rule, at)?)
+}
+
+#[tauri::command]
+pub async fn rule_remove(state: State<'_, AppState>, id: Uuid) -> Result<Rules, IpcError> {
+    Ok(state.orchestrator.rules().remove(id)?)
+}
+
+/// Whether an agent starts on a request without asking.
+#[tauri::command]
+pub async fn assistant_autonomy_get(state: State<'_, AppState>) -> Result<AutonomyMode, IpcError> {
+    Ok(state.orchestrator.assistant_autonomy())
+}
+
+/// Change that; returns what was stored.
+#[tauri::command]
+pub async fn assistant_autonomy_set(
+    state: State<'_, AppState>,
+    mode: AutonomyMode,
+) -> Result<AutonomyMode, IpcError> {
+    Ok(state.orchestrator.set_assistant_autonomy(mode)?)
+}
+
+/// What went wrong with Podium's own files at this start; empty the next time.
+#[tauri::command]
+pub async fn notices_take(state: State<'_, AppState>) -> Result<Vec<String>, IpcError> {
+    Ok(state.orchestrator.take_notices())
+}
+
+/// Whether the assistant is turned on.
+#[tauri::command]
+pub async fn assistant_enabled_get(state: State<'_, AppState>) -> Result<bool, IpcError> {
+    Ok(state.orchestrator.assistant_enabled())
+}
+
+/// Turn the assistant off or on; returns what was stored. Agents that already
+/// work go on.
+#[tauri::command]
+pub async fn assistant_enabled_set(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, IpcError> {
+    Ok(state.orchestrator.set_assistant_enabled(enabled)?)
+}
+
+/// Whether Podium sends desktop notifications.
+#[tauri::command]
+pub async fn assistant_notifications_get(state: State<'_, AppState>) -> Result<bool, IpcError> {
+    Ok(state.orchestrator.desktop_notifications())
+}
+
+/// Turn those on or off; returns what was stored.
+#[tauri::command]
+pub async fn assistant_notifications_set(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, IpcError> {
+    Ok(state.orchestrator.set_desktop_notifications(enabled)?)
+}
+
+/// How often the assistant sweeps the user's external sources, and which of
+/// them it looks at. `intervalMinutes` of 0 turns the sweep off.
+#[tauri::command]
+pub async fn assistant_polling_get(
+    state: State<'_, AppState>,
+) -> Result<AssistantPolling, IpcError> {
+    Ok(state.orchestrator.assistant_polling())
+}
+
+/// Change those; returns what was stored. A new interval is picked up by the
+/// running watcher on its next tick — no restart needed.
+#[tauri::command]
+pub async fn assistant_polling_set(
+    state: State<'_, AppState>,
+    interval_minutes: u64,
+    scope: SweepScope,
+) -> Result<AssistantPolling, IpcError> {
+    Ok(state.orchestrator.set_assistant_polling(AssistantPolling {
+        interval_minutes,
+        scope,
+    })?)
+}
+
+/// The colleagues whose requests start without the user, and those who wrote
+/// and are not on that list.
+#[tauri::command]
+pub async fn assistant_colleagues_get(state: State<'_, AppState>) -> Result<Colleagues, IpcError> {
+    Ok(state.orchestrator.colleagues())
+}
+
+/// Trust the colleague who asked for `job`: there is no way to name an id.
+/// This one and the two below return what [`assistant_colleagues_get`] does.
+#[tauri::command]
+pub async fn assistant_colleague_trust(
+    state: State<'_, AppState>,
+    job: JobId,
+) -> Result<Colleagues, IpcError> {
+    Ok(state.orchestrator.trust_colleague(job)?)
+}
+
+/// Whether answers go to this colleague by themselves.
+#[tauri::command]
+pub async fn assistant_colleague_auto_answer(
+    state: State<'_, AppState>,
+    source: String,
+    id: String,
+    enabled: bool,
+) -> Result<Colleagues, IpcError> {
+    Ok(state
+        .orchestrator
+        .set_colleague_auto_answer(&source, &id, enabled)?)
+}
+
+/// What a trusted colleague reads when an agent starts; empty for nothing.
+#[tauri::command]
+pub async fn assistant_on_it_text_set(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<Colleagues, IpcError> {
+    Ok(state.orchestrator.set_on_it_text(&text)?)
+}
+
+/// Stop trusting this colleague; jobs that run go on.
+#[tauri::command]
+pub async fn assistant_colleague_remove(
+    state: State<'_, AppState>,
+    source: String,
+    id: String,
+) -> Result<Colleagues, IpcError> {
+    Ok(state.orchestrator.remove_colleague(&source, &id)?)
+}
