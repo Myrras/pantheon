@@ -10,6 +10,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-31
+
 ### Added
 
 - **MCP server.** Selene can run a built-in MCP server so a local AI agent can
