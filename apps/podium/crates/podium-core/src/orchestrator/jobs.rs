@@ -38,18 +38,26 @@ struct Waiter<'a> {
 }
 
 impl<'a> Waiter<'a> {
-    /// Wait for `question`, ending an earlier call that did.
-    fn register(waiters: &'a AnswerWaiters, question: QuestionId) -> Self {
+    /// Wait for `question`, ending an earlier call that did. `None` when it is
+    /// no longer `open`. Checked under the lock: an answer closes the question
+    /// first and looks for a waiter next, so it finds this one, or this call
+    /// sees that the question is closed.
+    fn register(
+        waiters: &'a AnswerWaiters,
+        question: QuestionId,
+        open: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        let mut calls = waiters.lock().expect(LOCK_POISONED);
+        if !open() {
+            return None;
+        }
         let (sender, answer) = oneshot::channel();
-        waiters
-            .lock()
-            .expect(LOCK_POISONED)
-            .insert(question, sender);
-        Self {
+        calls.insert(question, sender);
+        Some(Self {
             waiters,
             question,
             answer,
-        }
+        })
     }
 }
 
@@ -368,13 +376,9 @@ impl Orchestrator {
         question: QuestionId,
         timeout: Duration,
     ) -> Option<String> {
-        let mut waiter = Waiter::register(&self.answer_waiters, question);
-        // Checked only once registered. An answer closes the question first
-        // and looks for a waiter next, so one that came before this call
-        // either finds the waiter gone unread or never saw it: both deliver.
-        if !self.jobs.has_question(id, question) {
-            return None;
-        }
+        let mut waiter = Waiter::register(&self.answer_waiters, question, || {
+            self.jobs.has_question(id, question)
+        })?;
         let (text, confirm) = tokio::time::timeout(timeout, &mut waiter.answer)
             .await
             .ok()?
