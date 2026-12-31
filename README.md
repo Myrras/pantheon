@@ -39,7 +39,7 @@ CI tests only the apps a pull request changes. A change to a shared file tests a
 
 Labels:
 
-- `app:podium` and so on: added automatically.
+- `app:podium` and so on: added automatically, except on pull requests from forks.
 - `podium:patch`, `podium:minor` or `podium:major`: releases that app after the merge. It needs an entry
   under `## [Unreleased]` in `apps/podium/CHANGELOG.md`. A pull request can release more than one app.
 - `no-release`: for a pull request that releases nothing.

@@ -1,9 +1,10 @@
 # Keeps the `app:<name>` labels of a PR equal to the apps it changes.
-# pull_request_target, so it can write labels; it never checks out the PR's code.
+# Not for PRs from forks: their token can't write labels, and GitHub blocks
+# pull_request_target on public repos.
 name: PR labels
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions:
@@ -14,6 +15,7 @@ concurrency:
 
 jobs:
   app-labels:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
