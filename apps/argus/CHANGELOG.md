@@ -11,6 +11,11 @@ when it merges.
 
 ## [Unreleased]
 
+### Fixed
+
+- The gh account chosen in Settings → Accounts is used again when `gh` on the
+  PATH is a wrapper script that picks its own account.
+
 ## [1.2.1] - 2026-12-23
 
 ### Fixed

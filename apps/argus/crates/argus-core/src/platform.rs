@@ -39,10 +39,50 @@ const WELL_KNOWN_GLAB: &[&str] = &[
 pub fn gh_binary() -> Option<&'static str> {
     static GH_PATH: OnceLock<Option<String>> = OnceLock::new();
     #[cfg(unix)]
-    let well_known = WELL_KNOWN_GH;
+    let (well_known, pick): (&[&str], fn(String) -> String) = (WELL_KNOWN_GH, |found| {
+        let dirs = login_path().unwrap_or_default().split(':');
+        let on_path = dirs
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join("gh"));
+        skip_script(
+            found,
+            on_path.chain(WELL_KNOWN_GH.iter().map(std::path::PathBuf::from)),
+        )
+    });
     #[cfg(windows)]
-    let well_known: &[&str] = &[];
-    cached_binary(&GH_PATH, "gh", well_known)
+    let (well_known, pick): (&[&str], fn(String) -> String) = (&[], std::convert::identity);
+    cached_binary(&GH_PATH, "gh", well_known, pick)
+}
+
+/// Argus passes the chosen account as `GH_TOKEN`; a `gh` wrapper script may
+/// replace it with its own pick, so prefer the first real (non-script) `gh`
+/// in `candidates`, else keep `resolved`.
+#[cfg(unix)]
+fn skip_script(
+    resolved: String,
+    candidates: impl IntoIterator<Item = std::path::PathBuf>,
+) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    if !is_script(Path::new(&resolved)) {
+        return resolved;
+    }
+    candidates
+        .into_iter()
+        .find(|p| {
+            // `metadata` follows symlinks (Homebrew's gh is one).
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                && !is_script(p)
+        })
+        .map_or(resolved, |p| p.to_string_lossy().into_owned())
+}
+
+/// Whether `path` starts with `#!`.
+#[cfg(unix)]
+fn is_script(path: &Path) -> bool {
+    let mut head = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| &head == b"#!")
 }
 
 /// The `glab` binary (GitLab's CLI), found and cached like [`gh_binary`].
@@ -52,15 +92,17 @@ pub fn glab_binary() -> Option<&'static str> {
     let well_known = WELL_KNOWN_GLAB;
     #[cfg(windows)]
     let well_known: &[&str] = &[];
-    cached_binary(&GLAB_PATH, "glab", well_known)
+    cached_binary(&GLAB_PATH, "glab", well_known, std::convert::identity)
 }
 
 /// `binary` resolved once into `cell`: the login shell's `command -v`, else
-/// the first of `well_known` that exists (Unix); `where` on Windows.
+/// the first of `well_known` that exists (Unix), passed through `pick`;
+/// `where` on Windows.
 fn cached_binary(
     cell: &'static OnceLock<Option<String>>,
     binary: &str,
     well_known: &[&str],
+    pick: fn(String) -> String,
 ) -> Option<&'static str> {
     cell.get_or_init(|| {
         #[cfg(unix)]
@@ -68,10 +110,11 @@ fn cached_binary(
             shell_stdout(&command_exists_query(binary))
                 .and_then(|out| parse_binary_path(&out))
                 .or_else(|| first_existing(well_known.iter().map(Path::new)))
+                .map(pick)
         }
         #[cfg(windows)]
         {
-            let _ = well_known;
+            let _ = (well_known, pick);
             shell_ok(&command_exists_query(binary)).then(|| binary.to_string())
         }
     })
@@ -393,6 +436,57 @@ mod tests {
             Some("/opt/homebrew/bin/gh\n")
         );
         assert_eq!(run_shell("/bin/sh", &sh, "exit 1", SHELL_TIMEOUT), None);
+    }
+
+    #[cfg(unix)]
+    fn write_exec(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_gh_wrapper_script_gives_way_to_the_real_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("wrap/gh");
+        let real = dir.path().join("real/gh");
+        write_exec(&wrapper, "#!/bin/sh\nGH_TOKEN=other exec gh \"$@\"\n");
+        write_exec(&real, "\x7fELF-fixture");
+        let picked = skip_script(
+            wrapper.to_string_lossy().into_owned(),
+            [wrapper.clone(), dir.path().join("missing/gh"), real.clone()],
+        );
+        assert_eq!(picked, real.to_string_lossy());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_gh_wrapper_script_stays_without_a_real_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("wrap/gh");
+        let not_exec = dir.path().join("plain/gh");
+        write_exec(&wrapper, "#!/bin/sh\n");
+        std::fs::create_dir_all(not_exec.parent().unwrap()).unwrap();
+        std::fs::write(&not_exec, "binary-fixture").unwrap();
+        let resolved = wrapper.to_string_lossy().into_owned();
+        assert_eq!(
+            skip_script(resolved.clone(), [wrapper.clone(), not_exec]),
+            resolved
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_real_gh_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real/gh");
+        let other = dir.path().join("other/gh");
+        write_exec(&real, "binary-fixture");
+        write_exec(&other, "binary-fixture");
+        let resolved = real.to_string_lossy().into_owned();
+        assert_eq!(skip_script(resolved.clone(), [other]), resolved);
     }
 
     #[test]
