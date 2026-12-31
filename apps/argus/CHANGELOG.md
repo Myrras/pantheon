@@ -11,6 +11,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-31
+
 ### Security
 
 - Updated libraries with known vulnerabilities.

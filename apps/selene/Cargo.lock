@@ -4651,7 +4651,7 @@ dependencies = [
 
 [[package]]
 name = "selene"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4674,7 +4674,7 @@ dependencies = [
 
 [[package]]
 name = "selene-core"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "async-trait",
  "bson",

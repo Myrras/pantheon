@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "podium"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "podium-core"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

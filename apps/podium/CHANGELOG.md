@@ -10,6 +10,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [3.8.1] - 2026-12-31
+
 ### Security
 
 - Updated the libraries behind the MCP server and its connections, which had known vulnerabilities.

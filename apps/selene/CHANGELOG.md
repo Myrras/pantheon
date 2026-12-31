@@ -10,6 +10,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-31
+
 ### Security
 
 - Updated the libraries behind the Excel export and the database connections, which had known vulnerabilities.
