@@ -10,6 +10,8 @@ when it merges.
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-31
+
 ### Added
 
 - Jobs: the assistant panel is now your list of jobs. Type what needs doing; Podium finds the project and starts an agent there by itself. It asks when it is not sure, or when a colleague you do not trust is asking. Answer its questions, follow its thread and reopen it when it is done.
