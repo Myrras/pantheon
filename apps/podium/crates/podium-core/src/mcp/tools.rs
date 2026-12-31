@@ -15,8 +15,8 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
@@ -1156,7 +1156,7 @@ impl ServerHandler for PodiumTools {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let caller = self.caller(&context);
         let agent = self.calling_process(&context);
         let names_itself = caller_key(&context).is_some();
@@ -1169,9 +1169,9 @@ impl ServerHandler for PodiumTools {
             .flatten();
         let tcc = ToolCallContext::new(self, request, context);
         let result = self.tool_router.call(tcc).await?;
-        if let Some(process) = maker {
+        if let (Some(process), CallToolResponse::Complete(result)) = (maker, &result) {
             let made: serde_json::Value =
-                serde_json::from_str(&result_text(&result)).unwrap_or_default();
+                serde_json::from_str(&result_text(result)).unwrap_or_default();
             if let Some(path) = made["path"].as_str() {
                 self.orchestrator.note_worktree(process, path.into());
             }
@@ -1207,10 +1207,10 @@ impl ServerHandler for PodiumTools {
         Ok(ListToolsResult::with_all_items(tools))
     }
 
-    fn get_info(&self) -> ServerInfo {
-        // `ServerInfo` is `#[non_exhaustive]`, so it cannot be built with a
+    fn get_info(&self) -> ServerConfig {
+        // `ServerConfig` is `#[non_exhaustive]`, so it cannot be built with a
         // struct expression — mutate a default instance instead.
-        let mut info = ServerInfo::default();
+        let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         if self.route == Route::Lookup {
             info.instructions = Some(
@@ -1300,7 +1300,7 @@ pub(super) fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResu
 }
 
 pub(super) fn text_result(text: String) -> CallToolResult {
-    CallToolResult::success(vec![Content::text(text)])
+    CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
 /// The text of a tool result.
