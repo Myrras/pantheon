@@ -59,6 +59,7 @@ jobs:
           sudo apt-get install -y "${packages[@]}"
       - name: Set up WSL
         if: matrix.wslDistro != ''
+        timeout-minutes: 10 # hangs now and then
         uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           distribution: ${{ matrix.wslDistro }}
