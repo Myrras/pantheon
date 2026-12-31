@@ -29,7 +29,8 @@ export function Bot({
   color: string | null;
   state: DeskState;
   seed: string;
-  size?: number;
+  /** In px, or a CSS length. */
+  size?: number | string;
   variant?: number;
 }) {
   // Idle looks like ended (grey, asleep); the desk adds the floating Z.
@@ -41,7 +42,13 @@ export function Bot({
     <span
       className={styles.bot}
       data-state={state}
-      style={size ? ({ "--s": `${size}px` } as CSSProperties) : undefined}
+      style={
+        size
+          ? ({
+              "--s": typeof size === "number" ? `${size}px` : size,
+            } as CSSProperties)
+          : undefined
+      }
       aria-hidden="true"
     >
       <i style={frame(botSheet(body, variant), seed)} />

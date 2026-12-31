@@ -15,6 +15,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   onAssistantEvent,
   onBoardChanged,
+  onEventsMissed,
   onMenuOpenSettings,
   onProcessAdded,
   onProcessRemoved,
@@ -28,7 +29,14 @@ import {
   onWindowCloseRequested,
   onWorktreesChanged,
 } from "./ipc/events";
-import { backendWslNetworkingMode } from "./ipc/commands";
+import { onJobEntry, onJobsChanged } from "./ipc/jobs";
+import { onRoutinesChanged } from "./ipc/routines";
+import {
+  backendWslNetworkingMode,
+  noticesTake,
+  quickShortcutSet,
+  toIpcError,
+} from "./ipc/commands";
 import { isMac, isWindows } from "./lib/platform";
 import {
   applyFontSizeToTerminals,
@@ -36,13 +44,19 @@ import {
 } from "./lib/terminalRegistry";
 import { subagentProcess } from "./lib/subagents";
 import { readTerminalTheme } from "./lib/terminalTheme";
-import { startAgentActivityMonitor } from "./state/agentActivityStore";
+import {
+  noteCrash,
+  startAgentActivityMonitor,
+} from "./state/agentActivityStore";
 import { useAssistantStore } from "./state/assistantStore";
 import { useIssueStore } from "./state/issueStore";
+import { useJobStore } from "./state/jobStore";
 import { useLayoutStore } from "./state/layoutStore";
+import { groupJobs, needsLine, resultsLine } from "./lib/jobs";
 import { useProcessStore } from "./state/processStore";
 import { useProjectStore } from "./state/projectStore";
 import { toastError } from "./state/toastStore";
+import { useRoutineStore } from "./state/routineStore";
 import { useScratchpadStore } from "./state/scratchpadStore";
 import { useSettingsStore } from "./state/settingsStore";
 import { useThemeStore } from "./state/themeStore";
@@ -54,6 +68,7 @@ import { LogoMark } from "./components/LogoMark";
 import { ModeChooser } from "./components/ModeChooser";
 import { Floor } from "./components/floor/Floor";
 import { GitBoard } from "./components/GitBoard";
+import { RoutinesModal } from "./components/routines/RoutinesModal";
 import { ScratchpadDetailPane } from "./components/ScratchpadDetailPane";
 import { SettingsModal } from "./components/SettingsModal";
 import { useSettingsRequestStore } from "./state/settingsRequestStore";
@@ -66,7 +81,47 @@ import { WindowControls } from "./components/WindowControls";
 import { AssistantIcon, PowerIcon, SettingsIcon } from "./components/icons";
 import styles from "./App.module.css";
 
+/** Pull again what the panel and the floor show from events. */
+function resync() {
+  void useAssistantStore.getState().loadSubagents();
+  useJobStore.getState().resync();
+  void useRoutineStore.getState().load();
+}
+
+/** Drop what belongs to a project that is closed. */
+function dropProject(projectId: string) {
+  useTodoStore.getState().dropProject(projectId);
+  useScratchpadStore.getState().dropProject(projectId);
+  useWorktreeStore.getState().dropProject(projectId);
+  useIssueStore.getState().dropProject(projectId);
+  const layout = useLayoutStore.getState();
+  if (layout.openBoard?.projectId === projectId) layout.clearOpenBoard();
+}
+
+/** The rest that events keep up to date. Not for each focus: it runs git per project. */
+async function reload() {
+  const before = useProjectStore.getState().projects;
+  void useProcessStore.getState().refresh();
+  void useProjectStore.getState().refreshRecents();
+  await useProjectStore.getState().refresh();
+  const { projects } = useProjectStore.getState();
+  for (const { id } of before)
+    if (!projects.some((p) => p.id === id)) dropProject(id);
+  for (const { id } of projects) {
+    void useTodoStore.getState().refresh(id);
+    void useScratchpadStore.getState().refresh(id);
+    void useWorktreeStore.getState().refresh(id);
+    void useIssueStore.getState().hydrate(id);
+  }
+}
+
 export default function App() {
+  const shortcut = useSettingsStore((s) => s.quick.shortcut);
+  useEffect(() => {
+    quickShortcutSet(shortcut).catch((e: unknown) =>
+      toastError("The shortcut for a job is off", toIpcError(e).message),
+    );
+  }, [shortcut]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRequest = useSettingsRequestStore((s) => s.request);
   useEffect(() => {
@@ -82,6 +137,13 @@ export default function App() {
   const mode = useLayoutStore((s) => s.mode);
   const assistantOpen = useLayoutStore((s) => s.assistantOpen);
   const setAssistantOpen = useLayoutStore((s) => s.setAssistantOpen);
+  const jobsAsking = useJobStore(
+    (s) => groupJobs(s.jobs, s.order).asking.length,
+  );
+  const jobResults = useJobStore(
+    (s) => groupJobs(s.jobs, s.order).results.length,
+  );
+  const jobsForYou = jobsAsking + jobResults;
   const assistantEnabled = useAssistantStore((s) => s.enabled);
   const assistantWidth = useLayoutStore((s) => s.assistantWidth);
   const setAssistantWidth = useLayoutStore((s) => s.setAssistantWidth);
@@ -89,8 +151,7 @@ export default function App() {
   const activeProcess = useProcessStore(
     (s) => s.processes.find((p) => p.id === s.activeProcessId) ?? null,
   );
-  // A sub-agent opened from the assistant panel: never in the process store,
-  // so its terminal pane is fed from the assistant store's snapshot.
+  // A helper's terminal: never in the process store, so its pane is fed from the assistant store's snapshot.
   const openSubagentId = useLayoutStore((s) => s.openSubagent);
   const openSubagent = useAssistantStore(
     (s) => s.subagents.find((a) => a.id === openSubagentId) ?? null,
@@ -109,16 +170,19 @@ export default function App() {
     void useProjectStore.getState().refreshRecents();
     void useProcessStore.getState().refresh();
     // Loaded here rather than by the panel: the activity monitor and the
-    // quit warning need the assistant's sub-agents with the panel closed too.
+    // quit warning need the helpers with the panel closed too.
     void useAssistantStore.getState().loadSubagents();
+    void useJobStore.getState().load();
+    void useRoutineStore.getState().load();
     const subscriptions: Promise<UnlistenFn>[] = [
       onProcessAdded(() => void useProcessStore.getState().refresh()),
       onProcessRemoved((e) =>
         useProcessStore.getState().applyRemoved(e.processId),
       ),
       onProcessStatus((e) => {
+        noteCrash(e.processId, e.status);
         useProcessStore.getState().applyStatus(e.processId, e.status);
-        // Sub-agent processes report their status here too, in between the
+        // Helpers report their status here too, in between the
         // `subagentsChanged` snapshots (a no-op for any other process).
         useAssistantStore.getState().applySubagentStatus(e.processId, e.status);
       }),
@@ -134,13 +198,7 @@ export default function App() {
       onProjectClosed((e) => {
         void useProjectStore.getState().refresh();
         void useProcessStore.getState().refresh();
-        useTodoStore.getState().dropProject(e.projectId);
-        useScratchpadStore.getState().dropProject(e.projectId);
-        useWorktreeStore.getState().dropProject(e.projectId);
-        useIssueStore.getState().dropProject(e.projectId);
-        const layout = useLayoutStore.getState();
-        if (layout.openBoard?.projectId === e.projectId)
-          layout.clearOpenBoard();
+        dropProject(e.projectId);
       }),
       onTodosChanged((e) => void useTodoStore.getState().refresh(e.projectId)),
       onScratchpadsChanged(
@@ -150,8 +208,16 @@ export default function App() {
         (e) => void useWorktreeStore.getState().refresh(e.projectId),
       ),
       onBoardChanged((e) => void useIssueStore.getState().hydrate(e.projectId)),
-      // The assistant's chat stream (its headless session's output).
       onAssistantEvent((e) => useAssistantStore.getState().apply(e)),
+      onJobsChanged((e) => useJobStore.getState().applyJobs(e.jobs)),
+      onJobEntry((e) => useJobStore.getState().applyEntry(e.jobId, e.entry)),
+      onRoutinesChanged((e) =>
+        useRoutineStore.getState().applyRoutines(e.routines),
+      ),
+      onEventsMissed(() => {
+        resync();
+        void reload();
+      }),
       // The backend blocked a quit because agents/terminals are still
       // running — surface the warning so the user can confirm or cancel.
       onWindowCloseRequested(() => setCloseWarnOpen(true)),
@@ -163,20 +229,18 @@ export default function App() {
     };
   }, []);
 
-  // Re-pull the sub-agent list whenever the window comes back into view: a
-  // webview held back while hidden may have missed snapshots, and the panel
-  // should be right the moment the user looks.
+  // Also whenever the window comes back into view: a webview held back while
+  // hidden may have missed events, and the panel should be right the moment
+  // the user looks.
   useEffect(() => {
-    const resync = () => {
-      if (document.visibilityState === "visible") {
-        void useAssistantStore.getState().loadSubagents();
-      }
+    const look = () => {
+      if (document.visibilityState === "visible") resync();
     };
-    window.addEventListener("focus", resync);
-    document.addEventListener("visibilitychange", resync);
+    window.addEventListener("focus", look);
+    document.addEventListener("visibilitychange", look);
     return () => {
-      window.removeEventListener("focus", resync);
-      document.removeEventListener("visibilitychange", resync);
+      window.removeEventListener("focus", look);
+      document.removeEventListener("visibilitychange", look);
     };
   }, []);
 
@@ -185,12 +249,15 @@ export default function App() {
   // so the alert fires once no matter how many views show the agent.
   useEffect(() => startAgentActivityMonitor(), []);
 
-  // Load the Responses list once at launch, even with the assistant pane
-  // closed: it is the baseline for "new item" desktop notifications, so what
-  // the persisted list already holds never pings.
   useEffect(() => {
-    void useAssistantStore.getState().loadResponses();
     void useAssistantStore.getState().loadEnabled();
+    void useAssistantStore.getState().loadDesktopNotifications();
+    noticesTake()
+      .then((notices) => {
+        for (const notice of notices)
+          toastError("A file of Podium is damaged", notice, { sticky: true });
+      })
+      .catch(() => undefined);
   }, []);
 
   // Terminals are not React-rendered, so push theme/font changes into the
@@ -335,30 +402,48 @@ export default function App() {
           <span className={styles.tagline}>agent console</span>
         </div>
         <div className={styles.titlebarRight}>
-          <button
-            type="button"
-            className={styles.settingsBtn}
-            aria-label="Assistant"
-            title="Assistant"
-            aria-pressed={assistantOpen}
-            onClick={() => setAssistantOpen(!assistantOpen)}
-          >
-            <AssistantIcon size={16} />
-          </button>
-          <button
-            type="button"
-            className={`${styles.settingsBtn} ${styles.powerBtn}`}
-            aria-label="Assistant power"
-            title={
-              assistantEnabled ? "Turn assistant off" : "Turn assistant on"
-            }
-            aria-pressed={assistantEnabled}
-            onClick={() =>
-              void useAssistantStore.getState().setEnabled(!assistantEnabled)
-            }
-          >
-            <PowerIcon size={16} />
-          </button>
+          {/* Floor mode has these on the front desk. */}
+          {mode !== "floor" && (
+            <>
+              <button
+                type="button"
+                className={styles.settingsBtn}
+                aria-label={[
+                  "Assistant",
+                  jobsAsking > 0 && needsLine(jobsAsking),
+                  jobResults > 0 && resultsLine(jobResults),
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
+                title="Assistant"
+                aria-pressed={assistantOpen}
+                onClick={() => setAssistantOpen(!assistantOpen)}
+              >
+                <AssistantIcon size={16} />
+                {jobsForYou > 0 && (
+                  <span className={styles.badge} aria-hidden>
+                    {jobsForYou}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`${styles.settingsBtn} ${styles.powerBtn}`}
+                aria-label="Assistant power"
+                title={
+                  assistantEnabled ? "Turn assistant off" : "Turn assistant on"
+                }
+                aria-pressed={assistantEnabled}
+                onClick={() =>
+                  void useAssistantStore
+                    .getState()
+                    .setEnabled(!assistantEnabled)
+                }
+              >
+                <PowerIcon size={16} />
+              </button>
+            </>
+          )}
           {/* macOS reaches Settings via the native menu bar (⌘,); the gear
               lives in the custom title bar on the other platforms. */}
           {!isMac && (
@@ -423,7 +508,8 @@ export default function App() {
             </main>
           </>
         )}
-        {assistantOpen && (
+        {/* In Floor mode the assistant is the front desk on the map, not a pane. */}
+        {assistantOpen && mode !== "floor" && (
           <>
             <div
               className={styles.sidebarResizer}
@@ -437,7 +523,8 @@ export default function App() {
         )}
       </div>
 
-      <Toasts />
+      <Toasts left={mode === "floor"} />
+      <RoutinesModal />
       <SettingsModal
         open={settingsOpen}
         onClose={() => {

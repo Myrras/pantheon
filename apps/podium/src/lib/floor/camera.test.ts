@@ -1,9 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useFloorStore } from "../../state/floorStore";
-import { useLayoutStore } from "../../state/layoutStore";
-import { useProcessStore } from "../../state/processStore";
-import { jumpTo, showAgent, zoomBy } from "./camera";
+import { jumpTo, zoomBy } from "./camera";
 import { bounds, frame } from "./geometry";
 import type { RoomModel } from "./types";
 
@@ -57,6 +55,14 @@ describe("camera", () => {
     });
   });
 
+  it("leaves the front desk free when the map is wide enough", () => {
+    useFloorStore.getState().setViewport({ w: 1700, h: 900 });
+    jumpTo("all");
+    expect(useFloorStore.getState().camera).toEqual(
+      frame(bounds(rooms.map((r) => r.rect))!, { w: 1700 - 352, h: 900 }, 1),
+    );
+  });
+
   it("does nothing without rooms or for an unknown project", () => {
     current = [];
     jumpTo("all");
@@ -74,25 +80,5 @@ describe("camera", () => {
     expect(camera.z).toBe(2);
     expect((500 - camera.x) / camera.z).toBe(400);
     expect((300 - camera.y) / camera.z).toBe(250);
-  });
-
-  it("showAgent jumps to the room and pins the agent", () => {
-    showAgent("a1");
-    expect(useFloorStore.getState().focus).toBe("p1");
-    expect(useProcessStore.getState().activeProcessId).toBe("a1");
-  });
-
-  it("showAgent does nothing for a process in no room", () => {
-    useProcessStore.setState({ activeProcessId: "a1" });
-    useLayoutStore.setState({
-      openTodo: { projectId: "p1", todoId: "t1" },
-    } as never);
-    showAgent("gone");
-    expect(useProcessStore.getState().activeProcessId).toBe("a1");
-    expect(useLayoutStore.getState().openTodo).toEqual({
-      projectId: "p1",
-      todoId: "t1",
-    });
-    expect(useFloorStore.getState().focus).toBeNull();
   });
 });

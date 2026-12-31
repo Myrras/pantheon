@@ -160,11 +160,17 @@
   --floor-screen: #0d1117;
   --floor-slot: #21262d;
   --floor-led: #56d364;
+  --floor-chair: #2d6a62;
+  --floor-rug: #7a2f3b;
+  --floor-lamp: #f2cc60;
 }
 
-/* Glass light reuses the light palette below and overrides it further down. */
+/* Glass light reuses the light palette below and overrides it further down.
+   `.on-paper` (a speech bubble, the job line at the front desk) is light in
+   every theme, as the paper in floor mode is; retro has its own cream. */
 :root[data-theme="light"],
-:root[data-theme="glass-light"] {
+:root[data-theme="glass-light"],
+:root:not([data-theme="retro"]) .on-paper {
   color-scheme: light;
 
   --canvas: #e7ebef; /* soft grey so white islands pop */

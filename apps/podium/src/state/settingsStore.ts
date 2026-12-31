@@ -17,12 +17,15 @@ export interface Settings {
     soundDataUrl: string;
     soundName: string; // display name of the picked file, for the UI
   };
+  /** Opens the job line over any app, in Tauri's spelling; blank for none. */
+  quick: { shortcut: string };
 }
 
 const DEFAULTS: Settings = {
   appearance: { reduceMotion: false },
   terminal: { fontSize: 13, shell: "" },
   notifications: { sound: true, soundDataUrl: "", soundName: "" },
+  quick: { shortcut: "CmdOrCtrl+Shift+Space" },
 };
 
 const STORAGE_KEY = "podium.settings";
@@ -38,6 +41,7 @@ function load(): Settings {
       appearance: { ...DEFAULTS.appearance, ...saved.appearance },
       terminal: { ...DEFAULTS.terminal, ...saved.terminal },
       notifications: { ...DEFAULTS.notifications, ...saved.notifications },
+      quick: { ...DEFAULTS.quick, ...saved.quick },
     };
   } catch {
     return structuredClone(DEFAULTS);
@@ -78,6 +82,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           appearance: merged.appearance,
           terminal: merged.terminal,
           notifications: merged.notifications,
+          quick: merged.quick,
         }),
       );
       if (section === "appearance") {

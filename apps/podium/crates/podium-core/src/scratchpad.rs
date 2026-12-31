@@ -434,7 +434,7 @@ fn derive_title(content: &str) -> Option<String> {
 /// Strip the markdown decoration off a line so a heading or bullet reads as
 /// a plain name. A line that is nothing but markers (a `---` rule, say) comes
 /// back empty, and [`derive_title`] then moves on to the next one.
-fn strip_markers(line: &str) -> &str {
+pub(crate) fn strip_markers(line: &str) -> &str {
     let mut rest = line.trim();
     while let Some(stripped) = rest.strip_prefix(['#', '>', '-', '*', '+']) {
         rest = stripped.trim_start();

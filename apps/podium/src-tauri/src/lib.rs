@@ -15,12 +15,13 @@
 mod commands;
 mod error;
 mod events;
+mod quick;
 mod state;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Listener, Manager, RunEvent, WindowEvent};
 use tauri_plugin_log::{Target, TargetKind};
 
 /// Global event the webview listens for to raise the "active processes" close
@@ -29,6 +30,37 @@ use tauri_plugin_log::{Target, TargetKind};
 const CLOSE_REQUESTED_EVENT: &str = "window:close-requested";
 
 use crate::state::AppState;
+
+/// A debug build (`just dev`, `just dev-signed`) runs beside the installed app:
+/// it has its own data folder, so also its own MCP files, and starts nothing by
+/// itself (no routines, no Slack/Teams check).
+const DEV: bool = cfg!(debug_assertions);
+
+/// Names the app data folder. The release one matches `tauri.conf.json`.
+const IDENTIFIER: &str = if DEV {
+    "com.podium.app.dev"
+} else {
+    "com.podium.app"
+};
+
+/// Whether an agent works this dev build (`scripts/drive`).
+fn is_driven() -> bool {
+    DEV && std::env::var_os("PODIUM_DRIVE").is_some()
+}
+
+/// The configuration of this build.
+fn context() -> tauri::Context {
+    let mut context = tauri::generate_context!();
+    let config = context.config_mut();
+    config.identifier = IDENTIFIER.to_string();
+    if DEV {
+        for window in &mut config.app.windows {
+            window.title = "Podium (dev)".to_string();
+            window.focus = !is_driven();
+        }
+    }
+    context
+}
 
 /// Build and run the Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -45,6 +77,7 @@ pub fn run() {
         // .window-state.json overriding our fix every time.
         .plugin(
             tauri_plugin_window_state::Builder::new()
+                .with_denylist(&[quick::LABEL])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
                         - tauri_plugin_window_state::StateFlags::DECORATIONS,
@@ -66,12 +99,27 @@ pub fn run() {
                 .build(),
         )
         .manage(AppState::new())
+        // The job line that a shortcut opens over other apps.
+        .manage(quick::Before::default())
+        .plugin(quick::plugin())
         // Warn before the red close button quits Podium while agents or
         // terminals are still running (exiting SIGKILLs every process group).
         // `prevent_close` keeps the window; the webview shows the warning and
         // calls `window_confirm_close` to go through with it. Cmd+Q / app-quit
         // takes the `RunEvent::ExitRequested` path below instead.
         .on_window_event(|window, event| {
+            if window.label() == quick::LABEL {
+                if let WindowEvent::Focused(false) = event {
+                    quick::left(window.app_handle());
+                }
+                return;
+            }
+            // It would keep Podium running without a window to see.
+            if let WindowEvent::Destroyed = event {
+                if let Some(quick) = window.get_webview_window(quick::LABEL) {
+                    let _ = quick.destroy();
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
                 if state.force_close.load(Ordering::SeqCst)
@@ -137,6 +185,18 @@ pub fn run() {
                 });
             }
 
+            // Behind the user's own windows, where Stage Manager leaves it alone
+            // and it can still be photographed. The config's `alwaysOnBottom`
+            // does not hold on macOS.
+            if is_driven() {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.set_always_on_bottom(true)?;
+                }
+                // For the shortcut, which a debug build does not take.
+                let handle = app.handle().clone();
+                app.listen_any("drive:quick", move |_| quick::toggle(&handle));
+            }
+
             // Fix the backend (native, or WSL on Windows) before anything
             // can spawn: the MCP server, the assistant and the projects the
             // frontend reopens all run through it.
@@ -160,12 +220,14 @@ pub fn run() {
             state
                 .orchestrator
                 .set_boards_path(app.path().app_data_dir()?.join("boards.json"));
-            // The assistant's Responses list outlives a restart (and the
-            // blank conversation every launch starts with): items are the
-            // user's to clear.
+            // Jobs and their threads outlive a restart.
             state
                 .orchestrator
-                .set_responses_path(app.path().app_data_dir()?.join("assistant-responses.json"));
+                .set_jobs_path(app.path().app_data_dir()?.join("jobs.json"));
+            // After the jobs: a run says what its job says.
+            state
+                .orchestrator
+                .set_routines_path(app.path().app_data_dir()?.join("routines.json"));
             // Global agent settings (command override + default args per
             // adapter, merge mode) persist in the app data dir too.
             state
@@ -176,11 +238,10 @@ pub fn run() {
             state
                 .orchestrator
                 .set_session_memory_path(app.path().app_data_dir()?.join("session_memory.json"));
-            // The personal assistant's headless CLI child runs in the app
-            // data dir: a stable, writable cwd that is not one of the user's
-            // projects (it is workspace-wide, not per project). Its
-            // transcript (`assistant.json`) and memory
-            // (`assistant-memory.md`) live there too.
+            // The CLI Podium runs for itself (the router and the routine
+            // check) runs in the app data dir: a stable, writable cwd that is
+            // not one of the user's projects. The user's rules (`rules.json`)
+            // live there too.
             state
                 .orchestrator
                 .configure_assistant(podium_core::AssistantConfig {
@@ -202,43 +263,37 @@ pub fn run() {
             {
                 tracing::warn!("could not set up the assistant workspace: {e}");
             }
-            // Every launch starts the assistant on a blank conversation: the
-            // panel's day-start button is the way back in, and a transcript
-            // replayed from days ago is mostly noise. `assistant-memory.md`
-            // survives this, and is what carries continuity instead.
-            // `block_on` rather than a spawned task: `setup` runs on the main
-            // thread with no reactor of its own (spawning a bare `tokio` task
-            // here once aborted the app), and the clear must be done *before*
-            // the frontend asks for the transcript — a task racing that call
-            // would replay the old conversation into a fresh panel. There is
-            // no session to kill this early, so this only rewrites one file.
-            // Nothing runs yet, so there are no sub-agents to keep or stop.
-            tauri::async_runtime::block_on(state.orchestrator.assistant_new_conversation(false));
             // With the assistant turned off (Settings → Assistant) nothing
-            // below starts a session: the watcher's nudges and sweeps are
-            // dropped one by one while the setting is off.
-            // Watch the workspace on the assistant's behalf: an agent that
-            // finished or crashed, one that looks stuck and lingering to-dos
-            // become chat nudges — each starting the assistant's CLI if it is
-            // not already running, so the user hears about it there and then.
-            // A second, slower lane asks it to check the user's external
-            // sources (Slack, Teams) every few minutes and stay quiet unless
-            // something needs them. Silent while the proactivity setting is
-            // off. Spawned from inside the async runtime:
+            // below does anything.
+            // The routine check of the user's external sources (Slack, Teams)
+            // for messages waiting for them. Spawned from inside the async runtime:
             // `setup` runs on the main thread, where the watcher's
             // `tokio::spawn` has no reactor and aborts the app.
-            let orchestrator = Arc::clone(&state.orchestrator);
-            tauri::async_runtime::spawn(async move {
-                podium_core::proactivity::spawn(
-                    &orchestrator,
-                    podium_core::ProactivityConfig::default(),
-                );
+            if !DEV {
+                let orchestrator = Arc::clone(&state.orchestrator);
+                tauri::async_runtime::spawn(async move {
+                    podium_core::proactivity::spawn(
+                        &orchestrator,
+                        podium_core::ProactivityConfig::default(),
+                    );
+                });
+            }
+            // From here on a job gets its agent. After the jobs file and the
+            // assistant's setup above, which it reads.
+            state.orchestrator.start_dispatcher();
+            // And keeps it. Before the frontend opens a project, which brings
+            // agents back. `block_on` for the runtime, as above.
+            tauri::async_runtime::block_on(async {
+                let config = podium_core::JobWatchConfig::default();
+                state.orchestrator.watch_jobs(config);
             });
             // Remove agents that have been exited for the configured time
             // (Settings → Agents, default 5 minutes, 0 = never). Same reason
             // as above for spawning it from inside the runtime.
             let orchestrator = Arc::clone(&state.orchestrator);
             tauri::async_runtime::spawn(async move {
+                // Tells agents on jobs that they work in the same files.
+                orchestrator.watch_overlaps();
                 podium_core::agent::cleanup::spawn(
                     &orchestrator,
                     podium_core::AgentCleanupConfig::default(),
@@ -263,6 +318,14 @@ pub fn run() {
                 }
                 Err(e) => tracing::error!("failed to start mcp server: {e}"),
             }
+            // Last: a run needs all of the above.
+            tauri::async_runtime::block_on(async {
+                let config = podium_core::RoutineConfig {
+                    by_itself: !DEV,
+                    ..Default::default()
+                };
+                state.orchestrator.start_routines(config);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -294,30 +357,25 @@ pub fn run() {
             commands::process::process_write,
             commands::process::process_resize,
             commands::process::process_attach,
-            commands::assistant::assistant_send,
-            commands::assistant::assistant_day_start,
-            commands::assistant::assistant_transcript,
-            commands::assistant::assistant_new_conversation,
-            commands::assistant::assistant_memory_get,
-            commands::assistant::assistant_memory_set,
+            commands::assistant::rules_list,
+            commands::assistant::rule_add,
+            commands::assistant::rule_put,
+            commands::assistant::rule_remove,
             commands::assistant::assistant_autonomy_get,
             commands::assistant::assistant_autonomy_set,
+            commands::assistant::notices_take,
             commands::assistant::assistant_enabled_get,
             commands::assistant::assistant_enabled_set,
-            commands::assistant::assistant_proactivity_get,
-            commands::assistant::assistant_proactivity_set,
+            commands::assistant::assistant_notifications_get,
+            commands::assistant::assistant_notifications_set,
             commands::assistant::assistant_polling_get,
             commands::assistant::assistant_polling_set,
-            commands::assistant::assistant_resolve_proposal,
-            commands::assistant::assistant_queue_edit,
-            commands::assistant::assistant_queue_send_now,
-            commands::assistant::assistant_queue_remove,
-            commands::assistant::assistant_interrupt,
-            commands::assistant::assistant_responses_list,
-            commands::assistant::assistant_response_dismiss,
-            commands::assistant::assistant_response_reply,
+            commands::assistant::assistant_colleagues_get,
+            commands::assistant::assistant_colleague_trust,
+            commands::assistant::assistant_colleague_auto_answer,
+            commands::assistant::assistant_on_it_text_set,
+            commands::assistant::assistant_colleague_remove,
             commands::assistant::assistant_subagents_list,
-            commands::assistant::assistant_subagent_stop,
             commands::backend::backend_settings_get,
             commands::backend::backend_settings_set_wsl_distro,
             commands::backend::backend_settings_set_native_drive_projects,
@@ -358,6 +416,9 @@ pub fn run() {
             commands::scratchpad::scratchpad_remove,
             commands::scratchpad::scratchpad_unassign,
             commands::window::window_confirm_close,
+            commands::window::user_idle_seconds,
+            quick::quick_shortcut_set,
+            quick::quick_close,
             commands::issues::issues_board,
             commands::issues::issues_board_cached,
             commands::issues::issues_board_move,
@@ -366,11 +427,28 @@ pub fn run() {
             commands::issues::issues_setup_save,
             commands::issues::issues_setup_remove,
             commands::issues::issues_project_setup_set,
+            commands::jobs::jobs_list,
+            commands::jobs::job_get,
+            commands::jobs::job_create,
+            commands::jobs::job_send,
+            commands::jobs::job_answer,
+            commands::jobs::job_allow_changes,
+            commands::jobs::job_outgoing_send,
+            commands::jobs::job_outgoing_settle,
+            commands::jobs::job_seen,
+            commands::jobs::job_reopen,
+            commands::routines::routines_list,
+            commands::routines::routine_put,
+            commands::routines::routine_remove,
+            commands::routines::routine_run,
+            commands::routines::routine_inventory,
+            commands::routines::routine_draft_accept,
+            commands::routines::routine_draft_dismiss,
             commands::worktree::worktree_list,
             commands::worktree::worktree_remove,
             commands::worktree::worktree_open_in_warp,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| match event {
@@ -433,11 +511,11 @@ fn init_backend(app_data_dir: &std::path::Path) {
 /// The 0600 `mcp/server.json` (URL + token of the running MCP server) in the
 /// app data dir; `PODIUM_APP_DATA_DIR` overrides that dir for non-standard
 /// setups. Mirrors Tauri's `app_data_dir` ({data_dir}/{identifier}) without
-/// booting a Tauri app; the identifier matches `tauri.conf.json`.
+/// booting a Tauri app.
 fn server_json_path() -> Option<std::path::PathBuf> {
     std::env::var_os("PODIUM_APP_DATA_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|dir| dir.join("com.podium.app")))
+        .or_else(|| dirs::data_dir().map(|dir| dir.join(IDENTIFIER)))
         .map(|dir| dir.join("mcp").join("server.json"))
 }
 

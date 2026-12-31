@@ -2,8 +2,13 @@ import { renderHook } from "@testing-library/react";
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { asking, job } from "../../components/jobs/testJobs";
+import type { JobSummary } from "../../ipc/jobs";
 import type { ProcessInfo, ProjectInfo } from "../../ipc/types";
 import { useAgentActivityStore } from "../../state/agentActivityStore";
+import { useAssistantStore } from "../../state/assistantStore";
+import { useFloorStore } from "../../state/floorStore";
+import { useJobStore } from "../../state/jobStore";
 import { useLayoutStore } from "../../state/layoutStore";
 import { useProcessStore } from "../../state/processStore";
 import { useProjectStore } from "../../state/projectStore";
@@ -71,6 +76,9 @@ beforeEach(() => {
   useProcessStore.setState({ processes: [] });
   useAgentActivityStore.setState({ details: {} });
   useLayoutStore.setState({ floorPositions: {}, floorDeskOrder: {} });
+  useAssistantStore.setState({ subagents: [] });
+  useJobStore.setState({ jobs: {}, order: [] });
+  useFloorStore.setState({ jobId: null });
 });
 
 describe("deskState", () => {
@@ -452,5 +460,167 @@ describe("desk-state work", () => {
     act(() => useLayoutStore.getState().setFloorDeskOrder("/fake/p", ["a2"]));
     expect(onChange).toHaveBeenCalledTimes(2);
     off();
+  });
+});
+
+describe("jobs on the floor", () => {
+  /** Newest update first, as the backend sends them; a new object each time. */
+  const setJobs = (...jobs: JobSummary[]) =>
+    useJobStore.getState().applyJobs(structuredClone(jobs));
+  const at = (id: string) => ({ id, root: `/fake/${id}`, name: id });
+  const agentOf = (processId?: string) => ({ processId, name: "Ada" });
+  const agent = (id: string, seq: number, over: Partial<ProcessInfo> = {}) => ({
+    ...proc(id, "p1", "agent"),
+    name: id,
+    seq,
+    ...over,
+  });
+  const desks = (i = 0) =>
+    getRooms()[i].desks.map(
+      (d) => `${d.job?.id ?? "-"}/${d.process?.id ?? "-"}`,
+    );
+  const setProcesses = (...processes: ProcessInfo[]) =>
+    useProcessStore.setState({ processes });
+  const helper = (id: string) =>
+    ({
+      id,
+      name: id,
+      kind: "lookup",
+      task: "x",
+      phase: "running",
+      status: { state: "running", pid: 1, since: "x" },
+    }) as never;
+
+  beforeEach(() => {
+    useProjectStore.setState({ projects: [project("p1")] });
+  });
+
+  it("puts the job at its agent's desk, and gives one without an agent its own", () => {
+    setProcesses(agent("d1", 1), agent("d2", 2));
+    setJobs(
+      job({ id: "dj2", project: at("p1"), agent: agentOf() }),
+      job({ id: "dj1", project: at("p1"), agent: agentOf("d1") }),
+      job({ id: "dj3", project: { root: "/fake/closed", name: "closed" } }),
+    );
+    expect(desks()).toEqual(["dj1/d1", "-/d2", "dj2/-"]);
+    expect(getRooms()).toHaveLength(1);
+    // The room is as large as its desks.
+    expect(getRooms()[0].rect.w).toBe(520);
+  });
+
+  it("lets the agent take over the desk where it stands, also one that comes back", () => {
+    const mine = {
+      id: "sj1",
+      title: "First",
+      project: at("p1"),
+      createdAt: "2024-04-03T11:00:00Z",
+    };
+    setProcesses(agent("s1", 11));
+    setJobs(
+      job({
+        id: "sj2",
+        title: "Second",
+        project: at("p1"),
+        agent: undefined,
+        state: "starting",
+      }),
+      job({ ...mine, agent: undefined, state: "starting" }),
+    );
+    expect(desks()).toEqual(["-/s1", "sj1/-", "sj2/-"]);
+    const { rect } = getRooms()[0];
+    // Announced before its job knows it: known by the name the dispatcher gave it.
+    setProcesses(agent("s1", 11), agent("s2", 12, { name: "First" }));
+    expect(desks()).toEqual(["-/s1", "sj1/s2", "sj2/-"]);
+    const second = job({
+      id: "sj2",
+      title: "Second",
+      project: at("p1"),
+      agent: undefined,
+      state: "starting",
+    });
+    setJobs(job({ ...mine, agent: agentOf("s2") }), second);
+    expect(desks()).toEqual(["-/s1", "sj1/s2", "sj2/-"]);
+    const look = getRooms()[0].variants.s2;
+    // Ended: the job lets go of the process, which is still in the list.
+    setJobs(job({ ...mine, agent: agentOf() }), second);
+    expect(desks()).toEqual(["-/s1", "sj1/s2", "sj2/-"]);
+    setProcesses(agent("s1", 11), agent("s9", 19));
+    setJobs(job({ ...mine, agent: agentOf("s9") }), second);
+    expect(desks()).toEqual(["-/s1", "sj1/s9", "sj2/-"]);
+    expect(getRooms()[0].variants.s9).toBe(look);
+    expect(getRooms()[0].rect).toEqual(rect);
+  });
+
+  it("gives a job one desk when two agents carry its name", () => {
+    setProcesses(
+      agent("t1", 1, { name: "Same" }),
+      agent("t2", 2, { name: "Same" }),
+    );
+    setJobs(
+      job({ id: "tj", title: "Same", project: at("p1"), agent: undefined }),
+    );
+    expect(desks()).toEqual(["tj/t1", "-/t2"]);
+  });
+
+  it("follows a dragged order of jobs and agents", () => {
+    setProcesses(agent("o1", 1), agent("o2", 2));
+    setJobs(job({ id: "oj1", project: at("p1"), agent: agentOf("o1") }));
+    useLayoutStore
+      .getState()
+      .setFloorDeskOrder("/fake/p1", ["o2", "oj1", "o1"]);
+    expect(desks()).toEqual(["-/o2", "oj1/o1"]);
+    // Another job for the same agent: its desk stays.
+    setJobs(job({ id: "oj2", project: at("p1"), agent: agentOf("o1") }));
+    expect(desks()).toEqual(["-/o2", "oj2/o1"]);
+  });
+
+  it("clears a finished job once its thread is closed, with its agent running", () => {
+    setProcesses(agent("f1", 1), agent("f2", 2));
+    const done = { id: "fj1", project: at("p1"), agent: agentOf("f1") };
+    useFloorStore.setState({ jobId: "fj1" });
+    setJobs(job({ ...done, state: "done" }));
+    expect(desks()).toEqual(["fj1/f1", "-/f2"]);
+    useFloorStore.getState().closeJob();
+    expect(desks()).toEqual(["-/f2"]);
+    expect(getRooms()[0].agents.map((p) => p.id)).toEqual(["f1", "f2"]);
+    setJobs(job({ ...done, state: "working" }));
+    expect(desks()).toEqual(["fj1/f1", "-/f2"]);
+  });
+
+  it("counts and marks jobs that need the user, with or without an agent", () => {
+    setProcesses(agent("n1", 1), agent("n2", 2));
+    useAgentActivityStore.setState({ details: { n1: act1("working") } });
+    setJobs(
+      asking({ id: "nj2", project: at("p1"), agent: undefined }),
+      asking({ id: "nj1", project: at("p1"), agent: agentOf("n1") }),
+    );
+    expect(getRooms()[0]).toMatchObject({
+      needs: 2,
+      working: 0,
+      marks: [0, 2],
+      lit: true,
+    });
+  });
+
+  it("keeps the rooms of unchanged jobs over a new snapshot", () => {
+    useProjectStore.setState({ projects: [project("p1"), project("p2")] });
+    const one = job({ id: "k1", project: at("p1") });
+    const two = job({ id: "k2", project: at("p2") });
+    setJobs(one, two);
+    const before = getRooms();
+    setJobs(one, two);
+    expect(getRooms()).toBe(before);
+    setJobs({ ...two, statusLine: "Something else" }, one);
+    const after = getRooms();
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).not.toBe(before[1]);
+  });
+
+  it("gives a job without a project no room, whoever works on it", () => {
+    useAssistantStore.setState({ subagents: [helper("h1")] });
+    setJobs(job({ id: "w1", project: undefined, agent: agentOf("h1") }));
+    const rooms = getRooms();
+    expect(rooms.map((r) => r.project.id)).toEqual(["p1"]);
+    expect(rooms[0].desks).toEqual([]);
   });
 });

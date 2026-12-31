@@ -34,4 +34,12 @@ describe("Toasts", () => {
 
     expect(screen.queryByText("Remove from workspace")).not.toBeInTheDocument();
   });
+
+  it("leaves the front desk's corner free", () => {
+    useToastStore.getState().push({ kind: "success", message: "Saved" });
+
+    render(<Toasts left />);
+
+    expect(screen.getByRole("region")).toHaveAttribute("data-left", "true");
+  });
 });

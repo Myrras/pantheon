@@ -18,10 +18,10 @@ subscription stays mounted in App. `Floor` calls `floorStore.reset()` on unmount
 
 - `layoutStore` (persisted): `floorPositions` (`project.root` → `[x, y]`),
   `setFloorPosition`, `setFloorPositions` (several, one write),
-  `resetFloorPositions`; `floorDeskOrder` (`project.root` → agent ids, as
-  dragged) and `setFloorDeskOrder`; `forgetProject(root)` drops the
-  position and desk order too. Process ids are new after an app restart, so a
-  saved desk order then matches nothing and desks fall back to oldest first.
+  `resetFloorPositions`; `floorDeskOrder` (`project.root` → job and agent ids,
+  as dragged) and `setFloorDeskOrder`; `forgetProject(root)` drops the
+  position and desk order too. Process ids are new after an app restart but job
+  ids are not, so only desks without a job then fall back to oldest first.
 - `floorStore` (memory): `camera {x,y,z}`, `animate`, `viewport`, `focus`
   (`"all"` | project id | `null` after a manual pan or zoom), `popover`,
   `terminalId`, `hoverDesk`, `agentModal`, `scratchpadAgentModal`, `fitted`
@@ -31,7 +31,13 @@ subscription stays mounted in App. `Floor` calls `floorStore.reset()` on unmount
   After it, a changed room count fits all again while `focus` is `"all"`
   (projects are restored one by one); a remount or a room drag does not.
   `setCamera` defaults to `focus: null, animate: false`; `openTerminal` closes
-  the popover.
+  the popovers.
+- `floorStore.deskPopover` (`"list" | "tray" | null`): the front desk's
+  popover. `toggleDesk` clears `popover` and `openPopover` clears
+  `deskPopover`, so one popover is open at a time. The queue's +N button and the
+  tray open them.
+- The front desk holds the assistant's power button (`enabled`); the title bar
+  shows the Assistant and power buttons only in Project mode.
 - The pinned desk is `processStore.activeProcessId`; the open modal is
   `floorStore.terminalId`.
 
@@ -59,7 +65,7 @@ subscription stays mounted in App. `Floor` calls `floorStore.reset()` on unmount
   `useSyncExternalStore` over `subscribeRooms`, which skips layout-store
   changes that leave `floorPositions` and `floorDeskOrder` alone.
   `grown` tracks which rooms grew at the latest size change, for `layoutRooms`.
-- `camera.ts`: `jumpTo("all" | projectId)` (animated), `zoomBy`, `showAgent`.
+- `camera.ts`: `jumpTo("all" | projectId)` (animated), `zoomBy`.
 - `startAgent.ts`: `startAgentIn` for the nameplate +. As assistant context it
   attaches one project at most (`setSelectedProject`); × on its chip detaches
   it in the selection store.
@@ -90,8 +96,10 @@ subscription stays mounted in App. `Floor` calls `floorStore.reset()` on unmount
 
 ## Components
 
-`Floor` → `FloorHeader`, `FloorMap` + `FloorWaypoints` + `FocusBeacons`, then `FloorStatusBar`,
-`FloorPopovers`, `FloorTerminalModal`, `FloorBoardModal`, `FloorAgentModals`. `FloorMap` → `Room` → `RoomNameplate`, `RoomWall`, `Desk`.
+`Floor` → `FloorHeader`, `FloorMap` + `FloorWaypoints` + `FocusBeacons` + `FrontDesk`, then
+`FloorStatusBar`, `FloorPopovers`,
+`FrontDeskPopovers` (anchored on `data-desk="<list|tray>"`), `FloorTerminalModal`,
+`FloorBoardModal`, `FloorAgentModals`. `FloorMap` → `Room` → `RoomNameplate`, `RoomWall`, `Desk`.
 `Room` makes its agent desks draggable (native HTML5 drag, `Desk`'s `drag`
 prop): a drop on another desk of the same room takes that desk's place
 (`reorderIds`) and saves the room's order with `setFloorDeskOrder`. Desks are
@@ -161,6 +169,116 @@ buttons, so `FloorMap` never starts a pan on them.
   modal shows the state; × closes it (after a confirmation); the nameplate's Git board icon calls `openBoardInWorkArea` and its terminal icon calls
   `newTerminal` and opens the new terminal in the modal (`openTerminal`).
 
+## Front desk
+
+`FrontDesk` is the assistant's reading corner, pinned to the bottom-right of the
+map area, outside the world layer. It is where jobs ([jobs.md](jobs.md)) start
+and come back.
+
+- `ReadingCorner` is the drawing: rectangles on a 78 by 45 grid of `--u` (3 px,
+  about a pixel of the desks on the map), a layer behind the assistant and one before it. Colours
+  come from the `--floor-*` tokens, the same in every theme. The furniture does
+  nothing itself: `FrontDesk` lays buttons over the lamp (the assistant's power),
+  the clock (`RoutinesButton`) and the side table (`TrayButton`). Move furniture
+  in both files.
+- The bubble holds the question of the longest waiting job without a project
+  (`JobQuestion`), else what `useAssistantDesk` says, how many jobs need the
+  user and how many results there are to read (a button to the oldest). It and the job line are `.on-paper`: the light palette in every theme
+  (`tokens.css`).
+- The wrapper lets the pointer through, so the map between the parts pans. The
+  floor under the corner covers rooms with the canvas (a blur on glass).
+
+- The job line is `JobComposer` with `pill`, always there. A nameplate's + with the
+  assistant on puts the project on it and gives it the focus (`startAgentIn`).
+- The assistant (`AssistantDesk`, also in the panel of Project mode) shows what
+  `useAssistantDesk` says: `working` (typing) while a job without a project is
+  underway, from the moment it is given and also when the assistant is off;
+  `checking` (letters) during the Slack/Teams check; `idle` reads the paper and
+  every 6 s peeks over it; `off` sleeps. With reduced motion the paper stays low.
+  `seated` drops its own desk.
+- Jobs without a project (a list, `HelperRow`) stand beside the corner, or above
+  it on a narrow map: first those that wait for the user, then those underway,
+  each with a mini bot and what its helper says. A click opens the thread.
+- `besideDesk` (`camera.ts`) frames the rooms left of the desk, on a map at least
+  three corners wide. Its width mirrors `FrontDesk.module.css`.
+- Queue (a list): one figure per job of a room in `groupJobs().asking` (longest
+  waiting first). A result has its own desk with a tick and gets no figure, unless
+  its project is closed and there is no desk. Six show; "+N" opens the `list` popover
+  with all of `forYou`: those that ask, then every result. The mark says why: a question, a message for a colleague that
+  waits to be sent (`toSend`), or a result.
+- A job figure's card (`JobBrief`, CSS hover or focus-within) holds the question
+  with `JobQuestion`, or that message or the status line and Open; the figure itself calls
+  `openJob`. A colleague's job is a person sprite with their name. Hover and
+  focus set `hoverDesk` to the agent's process id.
+- Notices (`Toasts`) come bottom left in Floor mode: the corner is taken.
+- New questions are announced only here: one `QuestionAnnouncer` per job,
+  mounted before the question arrives.
+- `FrontDeskTray`: the History button (no count: there is nothing to do there) and the `tray` popover's list, newest first, searchable past 10, with
+  Reopen.
+- `PaperFlight`, mounted by `FrontDesk` beside the desk: a paper flies to the
+  room when a job created since the floor opened gets its project. The target is
+  computed from the room's rect and the camera at take-off; for a room off
+  screen it is the edge (`edgeSpot`). At most 5 at once, none with reduced
+  motion. `FLIGHT_MS` mirrors the CSS duration.
+
+## Jobs on the floor
+
+A desk is a job (see `jobs.md`). `RoomModel.desks` lists the room's desks in the
+order they stand: an agent with its job, an agent without one, or a job without
+a running agent. `RoomModel.agents` still holds every agent, also one whose desk
+is cleared.
+
+- **Which desk.** `deskGroups` (`rooms.ts`) pairs an agent with `jobOfProcess`.
+  Two gaps are bridged so a job never has two desks: an ended process the job
+  let go of but which is still listed, and a new agent that is announced before
+  its job knows it (matched on the name, which the dispatcher takes from the
+  job). A job of a closed project has no desk.
+- **Same place.** `seats` (memory) remembers a job's place and its bot's look by
+  job and process id, so an agent that starts or comes back sits down where the
+  job stood. A dragged order saves both ids. `Room` keys a desk by its job, so
+  `JobDesk` is swapped for `Desk` in the same slot.
+- **State.** `needsYou` and a message that waits to be sent count as "needs"
+  whatever the agent does; the second has its own mark and label. `ready` shows
+  the review mark. The label is the status line, except when the agent is gone.
+- **Click.** A job opens its thread (`openJob` → `JobModal`), an agent without a
+  job its terminal. `JobModal` uses the terminal modal's card, with its own saved
+  size (`job`). Esc closes it, except from the terminal.
+- **Clearing.** A `done` job has no desk unless its thread is open
+  (`floorStore.jobId`). Its process keeps running. `Room` shows the desk that
+  left as an inert copy that fades out where it stood.
+- **Without a project** a job has no room and no desk on the map: it is a row at
+  the [front desk](#front-desk) (`atDesk`). `FloorHeader` adds those to its
+  totals, as no room counts them. Their agents are the [helpers](helpers.md), in
+  `assistantStore.subagents` and not in `processStore`; their terminal opens with
+  `openSubagentInWorkArea`.
+- **Links.** `JobLinks` draws a line between two desks of the room whose jobs name
+  each other in `linked`: straight between neighbours, else through the gaps
+  around the desks (`linkPath`). It comes before the desks, so they cover it. Not
+  below `FAR_Z`, where only its label stays.
+- **Snapshots.** `jobs:changed` brings every job as a new object. `keepSame` hands
+  out the old one for a job that did not change, so only the rooms of changed
+  jobs re-render.
+
+### The question bubble
+
+`JobBubble` is the "?" mark (a button beside the desk button, so a press never
+drags the desk or opens the thread) plus the bubble around `JobQuestion`. `Room`
+opens one per room: the longest-waiting question, or the one whose mark was last
+hovered, focused or clicked. An open bubble stays while others come and go.
+A click on the mark of the open bubble closes it: the questions asked by then
+stay shut until the mark is entered, focused or clicked again, a new one still
+opens by itself.
+Below `BUBBLE_Z` it closes, and the mark opens the thread.
+
+`bubbleSpot` (`geometry.ts`) places it: above the desk, else right, left or
+below, whichever fits first. It covers no "?" mark of the room
+(`RoomModel.marks`) and stays between the room's sides, its floor and one grid
+cell above it. Rooms are at least one cell apart, so bubbles of two rooms cannot
+meet either. A bubble that fits nowhere is cut to the largest spot and scrolls.
+It knows the desk's layout from `Desk.module.css` (pad and mark), which is why
+every desk starts at the top of its slot. The bubble may cover the wall and the
+names of other desks.
+
 ## Focus mode
 
 `floorStore.focused` lists the agents kept in view, in focus order;
@@ -183,7 +301,7 @@ terminal only in the modal. While mounted, `Floor` therefore calls
 running agent whose activity is not `reported`; services and stopped processes
 get none. An unopened xterm has the PTY's default 80x24 grid, and its replies to
 queries in a replayed snapshot are not sent to the PTY, except for the first
-snapshot of a process started less than 5 s ago. Sub-agents are not covered.
+snapshot of a process started less than 5 s ago. Helpers are not covered.
 
 ## Esc and terminal rules
 
@@ -213,8 +331,8 @@ snapshot of a process started less than 5 s ago. Sub-agents are not covered.
   is open. The Git board's search field clears on Esc; empty,
   it blurs and lets Esc through, so the next handler closes the board.
 - The board's card ignores keys bubbled from a modal portalled out of it.
-- Close blurs first: `Popover` (Esc, ×, outside mousedown, a vanished anchor)
-  and `FloorTerminalModal` (× and the overlay) blur a focused element inside
+- Close blurs first: `Popover` (Esc, ×, outside mousedown, a vanished anchor),
+  `Modal` (Esc and the overlay) and `FloorTerminalModal` (× and the overlay) blur a focused element inside
   them (`blurWithin`) before they close, so a field's own onBlur commit saves
   it. React delivers no blur for an element its commit removes, so fields keep
   no unmount commit of their own. An Esc a field uses to cancel its edit calls
@@ -237,7 +355,7 @@ snapshot of a process started less than 5 s ago. Sub-agents are not covered.
   `processStop` while it is active, keeps the process and its modal (toast)
   when the stop fails, and otherwise calls `removeProcess` and then hides the
   modal. × closes the agent or
-  terminal (Shift skips the confirm; services and sub-agents only hide); a click
+  terminal (Shift skips the confirm; services and helpers only hide); a click
   beside the card hides the modal and keeps the process running; `Next: <name>` opens the next
   waiting agent or terminal. Stop and × (close) ask first in a confirm
   dialog inside the card (Esc only cancels it).

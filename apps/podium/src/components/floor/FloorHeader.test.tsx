@@ -17,6 +17,8 @@ import { useAgentActivityStore } from "../../state/agentActivityStore";
 import { useFloorStore } from "../../state/floorStore";
 import { useLayoutStore } from "../../state/layoutStore";
 import { useProjectStore } from "../../state/projectStore";
+import { useJobStore } from "../../state/jobStore";
+import { asking, job } from "../jobs/testJobs";
 import { FloorHeader } from "./FloorHeader";
 
 const room = (id: string, needs = 0, crashed = 0) => ({
@@ -86,6 +88,24 @@ describe("FloorHeader", () => {
     h.rooms = [];
     render(<FloorHeader />);
     expect(screen.getByText(/No projects yet/)).toBeTruthy();
+  });
+
+  it("counts the jobs at the front desk, which have no room", () => {
+    h.rooms = [];
+    const own = { project: undefined };
+    const jobs = [
+      job({ ...own, id: "a" }),
+      asking({ ...own, id: "b" }),
+      job({ ...own, id: "c", state: "done" }),
+      job({ id: "d" }),
+    ];
+    useJobStore.setState({
+      jobs: Object.fromEntries(jobs.map((j) => [j.id, j])),
+    });
+    render(<FloorHeader />);
+    expect(screen.getByText("1 need you")).toBeInTheDocument();
+    expect(screen.getByText("1 working")).toBeInTheDocument();
+    act(() => useJobStore.setState({ jobs: {} }));
   });
 
   it("Esc shows all unless a popover or terminal is open", () => {

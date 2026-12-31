@@ -2,8 +2,10 @@ import type { KeyboardEvent } from "react";
 
 import { jumpTo, zoomBy } from "../../lib/floor/camera";
 import { useRooms } from "../../lib/floor/rooms";
+import { atDesk, unsent } from "../../lib/jobs";
 import { scrollEdges } from "../../lib/scrollEdges";
 import { useFloorStore } from "../../state/floorStore";
+import { useJobStore } from "../../state/jobStore";
 import { useLayoutStore } from "../../state/layoutStore";
 import { useProjectStore } from "../../state/projectStore";
 import { FitIcon, ZoomInIcon, ZoomOutIcon } from "../icons";
@@ -19,9 +21,19 @@ export function FloorHeader() {
   const boardOpen = useLayoutStore((s) => s.openBoard !== null);
   const openProjectDialog = useProjectStore((s) => s.openProjectDialog);
 
-  const needs = rooms.reduce((n, r) => n + r.needs, 0);
+  const jobs = useJobStore((s) => s.jobs);
+  // The jobs at the front desk have no room to be counted in.
+  const own = Object.values(jobs).filter(
+    (j) => atDesk(j) && (j.state !== "done" || unsent(j)),
+  );
+  const asking = own.filter((j) => j.state === "needsYou" || unsent(j));
+
+  const needs = rooms.reduce((n, r) => n + r.needs, asking.length);
   const crashed = rooms.reduce((n, r) => n + r.crashed, 0);
-  const working = rooms.reduce((n, r) => n + r.working, 0);
+  const working = rooms.reduce(
+    (n, r) => n + r.working,
+    own.filter((j) => j.state === "working" && !asking.includes(j)).length,
+  );
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "Escape" && !blocked && !boardOpen) jumpTo("all");

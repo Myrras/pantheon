@@ -31,6 +31,9 @@ function applyTheme(mode: ThemeMode): void {
   document.documentElement.setAttribute("data-theme", mode);
 }
 
+/** The user can have chosen another in the main window. */
+export const rereadTheme = () => applyTheme(initialTheme());
+
 interface ThemeState {
   mode: ThemeMode;
   setTheme: (mode: ThemeMode) => void;

@@ -20,3 +20,11 @@ pub fn window_confirm_close(app: AppHandle, state: State<'_, AppState>) {
     state.force_close.store(true, Ordering::SeqCst);
     app.exit(0);
 }
+
+/// How long nobody touched the keyboard or the mouse of this computer; `None`
+/// where that cannot be told.
+#[tauri::command]
+pub fn user_idle_seconds() -> Option<u64> {
+    let idle = system_idle_time::get_idle_time().ok()?;
+    Some(idle.as_secs())
+}

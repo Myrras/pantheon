@@ -1,18 +1,24 @@
-/** Renders the stack of active toasts (bottom-right), driven by the toast store. */
+/** The stack of active toasts, bottom right, driven by the toast store. */
 
 import { useToastStore } from "../state/toastStore";
 
 import { CloseIcon, ErrorIcon, InfoIcon, SuccessIcon } from "./icons";
 import styles from "./Toasts.module.css";
 
-export function Toasts() {
+/** `left`: the bottom right is taken (Floor mode's front desk). */
+export function Toasts({ left = false }: { left?: boolean }) {
   const toasts = useToastStore((s) => s.toasts);
   const requestDismiss = useToastStore((s) => s.requestDismiss);
 
   if (toasts.length === 0) return null;
 
   return (
-    <div className={styles.stack} role="region" aria-label="Notifications">
+    <div
+      className={styles.stack}
+      data-left={left || undefined}
+      role="region"
+      aria-label="Notifications"
+    >
       {toasts.map((t) => (
         <div
           key={t.id}

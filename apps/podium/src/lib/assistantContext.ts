@@ -1,6 +1,6 @@
 /**
- * What the user currently has selected in Podium, offered to the assistant
- * chat as context — so a prompt can say "these to-dos" instead of pasting ids.
+ * What the user currently has selected in Podium, offered to a new
+ * job as context — so a prompt can say "these to-dos" instead of pasting ids.
  *
  * Two kinds of selection feed it, both from `lib/selection`:
  * - **Sidebar items** picked with Cmd/Ctrl+click (to-dos, scratchpads,
@@ -8,9 +8,10 @@
  *   not a selection; see the note there.
  * - **Selected text**.
  *
- * Context rides along as an ordinary `text` attachment: the backend already
- * folds those into the turn ("[Attached: <label>]\n<text>"), so nothing on
- * the Rust side had to learn about selections.
+ * Context rides along as an ordinary `text` attachment: the backend keeps each
+ * as a numbered file of the job and lists it in the agent's prompt, with the
+ * label behind the path, so nothing on the Rust side had to learn about
+ * selections.
  */
 
 import type { Attachment } from "../ipc/types";
@@ -24,9 +25,9 @@ import { type SelectedItem, useSelectionStore } from "./selection";
 export interface ContextItem {
   /** Stable while the selection is unchanged, so a dismissal sticks. */
   key: string;
-  /** Chip text, and the attachment's label in the turn. */
+  /** Chip text, and the attachment's name. */
   label: string;
-  /** What the assistant is actually handed. */
+  /** What the agent is actually handed. */
   text: string;
 }
 

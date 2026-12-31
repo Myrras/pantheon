@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 
+import type { JobId } from "../ipc/jobs";
 import type { ProcessId, ProjectId, ScratchpadId, TodoId } from "../ipc/types";
 import type { FloorMode } from "../lib/floor/types";
 import { useProcessStore } from "./processStore";
@@ -15,21 +16,22 @@ interface LayoutPersisted {
    * section)` (default expanded).
    */
   collapsedSections: Record<string, boolean>;
-  /** Whether the assistant chat panel is expanded on the right. */
+  /** Whether the assistant panel is expanded on the right. */
   assistantOpen: boolean;
-  /** Width of the assistant chat panel in px. */
+  /** Width of the assistant panel in px. */
   assistantWidth: number;
   /** Project or Floor mode; `null` = not asked yet (shows the chooser, renders Project mode). */
   mode: FloorMode | null;
   /** Room positions on the floor in world px, keyed by project root. */
   floorPositions: Record<string, [number, number]>;
   /**
-   * Agent desk order per room, keyed by project root, as the user dragged it.
-   * shortcut: process ids are new after an app restart, so the order is lost
-   * then (desks fall back to oldest first); key on something stable (the
+   * Desk order per room, keyed by project root, as the user dragged it: job
+   * ids and agent ids.
+   * shortcut: process ids are new after an app restart, so a desk without a
+   * job loses its place then (oldest first); key on something stable (the
    * agent's session id) if that matters.
    */
-  floorDeskOrder: Record<string, ProcessId[]>;
+  floorDeskOrder: Record<string, (JobId | ProcessId)[]>;
 }
 
 const STORAGE_KEY = "podium.layout";
@@ -62,11 +64,11 @@ function validPositions(raw: unknown): Record<string, [number, number]> {
 }
 
 /** The entries of `raw` that are lists of strings. */
-function validDeskOrder(raw: unknown): Record<string, ProcessId[]> {
+function validDeskOrder(raw: unknown): Record<string, (JobId | ProcessId)[]> {
   if (!raw || typeof raw !== "object") return {};
   return Object.fromEntries(
     Object.entries(raw).filter(
-      (e): e is [string, ProcessId[]] =>
+      (e): e is [string, (JobId | ProcessId)[]] =>
         Array.isArray(e[1]) && e[1].every((id) => typeof id === "string"),
     ),
   );
@@ -201,8 +203,8 @@ export interface LayoutState extends LayoutPersisted {
    */
   openBoard: OpenBoard | null;
   /**
-   * The assistant's sub-agent whose terminal fills the work area, or `null`.
-   * Kept apart from the process store's focus because a sub-agent is never
+   * The helper whose terminal fills the work area, or `null`.
+   * Kept apart from the process store's focus because a helper is never
    * in that store (`process_list` leaves it out). In-memory; mutually
    * exclusive with the focused process, to-do, scratchpad and board.
    */
@@ -230,11 +232,11 @@ export interface LayoutState extends LayoutPersisted {
   setFloorPositions: (positions: Record<string, [number, number]>) => void;
   /** Forget every room position, so all rooms return to their default place. */
   resetFloorPositions: () => void;
-  /** Store a room's agent desk order (persisted). */
-  setFloorDeskOrder: (root: string, ids: ProcessId[]) => void;
-  /** Show or hide the assistant chat panel (persisted). */
+  /** Store a room's desk order (persisted). */
+  setFloorDeskOrder: (root: string, ids: (JobId | ProcessId)[]) => void;
+  /** Show or hide the assistant panel (persisted). */
   setAssistantOpen: (open: boolean) => void;
-  /** Resize the assistant chat panel (persisted, clamped). */
+  /** Resize the assistant panel (persisted, clamped). */
   setAssistantWidth: (w: number) => void;
   /** Fill the work area with a to-do (clears the focused process/scratchpad). */
   openTodoInWorkArea: (projectId: ProjectId, todoId: TodoId) => void;
@@ -251,9 +253,9 @@ export interface LayoutState extends LayoutPersisted {
   openBoardInWorkArea: (projectId: ProjectId) => void;
   /** Clear the open board (e.g. when a process takes the work area). */
   clearOpenBoard: () => void;
-  /** Fill the work area with a sub-agent's terminal (clears everything else). */
+  /** Fill the work area with a helper's terminal (clears everything else). */
   openSubagentInWorkArea: (id: ProcessId) => void;
-  /** Clear the open sub-agent (e.g. when a process takes the work area). */
+  /** Clear the open helper (e.g. when a process takes the work area). */
   clearOpenSubagent: () => void;
 }
 

@@ -33,6 +33,8 @@ const mk = (id: string, x: number, y: number): RoomModel => ({
     sections: { terminals: true },
   } as unknown as ProjectInfo,
   rect: { x, y, w: 400, h: 400 },
+  desks: [],
+  marks: [],
   agents: [],
   terminals: [],
   services: [],

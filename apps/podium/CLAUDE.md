@@ -88,15 +88,16 @@ Notes live in `docs/architecture/`, not here. Read the matching file before chan
 
 - `docs/architecture/overview.md` — crate layout and file tree; read first
 - `docs/architecture/core-contract-and-workspace.md` — Orchestrator entry point, sidebar sections, workspace.json
-- `docs/architecture/processes-and-agents.md` — PTY processes, supervision, agent adapters, session memory
+- `docs/architecture/processes-and-agents.md` — PTY processes, supervision, agent adapters, push rules, session memory
 - `docs/architecture/mcp-server.md` — built-in MCP server, auth, tools; read when adding a tool
-- `docs/architecture/cross-session-messaging.md` — messages between assistant/agent sessions
+- `docs/architecture/jobs.md` — jobs: states, thread, dispatch, delivery, lifecycle, office, overlap, intake, agent tools, store and events
 - `docs/architecture/todos.md` — per-project to-dos
 - `docs/architecture/scratchpads-and-worktrees.md` — shared notes, managed worktrees
 - `docs/architecture/git-board.md` — issues and PRs/MRs board, cache
-- `docs/architecture/assistant.md` — assistant chat, autonomy, persistence, queue, Responses
-- `docs/architecture/assistant-subagents.md` — sub-agent kinds, launch, cap, nudges, questions
-- `docs/architecture/assistant-memory-and-proactivity.md` — assistant memory, proactivity, notifications, proposals
+- `docs/architecture/helpers.md` — helpers, the agents of jobs without a project: kinds, launch, cap, ending
+- `docs/architecture/routines.md` — routines: asking an agent for one, the schedule, a run and what becomes of it, the lock on the tools the user chose
+- `docs/architecture/assistant-rules-and-check.md` — the assistant's settings, the user's rules, notifications, the routine Slack/Teams check
+- `docs/architecture/routines-inventory.md` — routines: which MCP servers, tools and skills a place has, which tools only read
 - `docs/architecture/wsl-backend.md` — Windows WSL-backend mode, path translation
 - `docs/architecture/tauri-ipc-contract.md` — Tauri commands, events, wire casing; read when adding a command
 - `docs/architecture/podium-yml.md` — `podium.yml` format
@@ -123,6 +124,8 @@ Notes live in `docs/architecture/`, not here. Read the matching file before chan
 `just` lists the recipes; most are shared (see above).
 
 - Worktrees share the main checkout's `target/`, so builds in different worktrees wait for each other.
+- A debug build (`just dev`, `just dev-signed`) runs safely beside the installed app: its data, MCP files and logs are under `com.podium.app.dev`, and it starts nothing by itself (no routines, no Slack/Teams check; "Run now" works). Its agents are real.
+- To try a change in the real app, run `PODIUM_DRIVE=1 just dev` in the background and work it with `scripts/drive/run.sh [--shot out.png] < step.js`, a step being `export default async ({ user, find, sleep }) => …` in the app's window. Do it for every change a user can see. Use a made-up project, not one of the user's.
 - `just dev` is signed anew on every rebuild, so macOS asks for the keychain each run. The `*-signed` recipes avoid that, without hot reload. `just install-signed` installs into `/Applications`.
 - Core integration tests use real PTYs and run in plain `cargo test`, no Docker. `just test-integration` is for Windows with WSL only.
 - CI does not build macOS on a PR: breakage there shows up at release.

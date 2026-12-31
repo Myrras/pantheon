@@ -10,6 +10,9 @@ dist
 dist-ssr
 *.local
 
+# What scripts/drive passes to the dev app and back
+.podium/drive
+
 # Rust / Cargo (workspace build output — large)
 /target
 

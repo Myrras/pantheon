@@ -205,6 +205,65 @@ const TROWS = [
   ".D............D.",
   ".D............D.",
 ];
+// 16x16 note (a Slack/Teams message), one frame. m outline, p paper, k text lines.
+const NROWS = [
+  "................",
+  "..mmmmmmmmmmmm..",
+  ".mppppppppppppm.",
+  ".mppppppppppppm.",
+  ".mppkkkkkkkkppm.",
+  ".mppppppppppppm.",
+  ".mppkkkkkkppppm.",
+  ".mppppppppppppm.",
+  ".mppkkkkppppppm.",
+  ".mppppppppppppm.",
+  "..mmmppmmmmmmm..",
+  "....mppm........",
+  "....mpm.........",
+  "....mm..........",
+  "................",
+  "................",
+];
+
+// 16x16 open newspaper, one frame, held in front of a bot of 16x16. p paper, s fold, h headline, g photo, k text, m lower edge, b hands.
+const NEWS = [
+  "................",
+  "................",
+  "................",
+  "................",
+  "ppppppppsppppppp",
+  "phhhhhhpspkkkkkp",
+  "ppppppppsppppppp",
+  "pggggkkpspkkkkkp",
+  "bggggpppsppppppb",
+  "bggggkkpspkkkkpb",
+  "ppppppppsppppppp",
+  "mmmmmmmmmmmmmmmm",
+  "................",
+  "................",
+  "................",
+  "................",
+];
+
+// 16x16 person (a colleague at the front desk). h hair, s skin, e eyes, c shirt, j jeans, k shoes.
+const PROWS = [
+  "................",
+  ".....hhhhhh.....",
+  "....hhhhhhhh....",
+  "....hssssssh....",
+  "....hsessesh....",
+  "....hssssssh....",
+  ".....ssssss.....",
+  "......ssss......",
+  "....cccccccc....",
+  "...cccccccccc...",
+  "...cccccccccc...",
+  "...sccccccccs...",
+  "....cccccccc....",
+  "....jjjjjjjj....",
+  "....jjj..jjj....",
+  "....kkk..kkk....",
+];
 
 const cache = new Map<string, string>();
 
@@ -283,3 +342,24 @@ export const miniSheet = (color: string): string =>
 export const monitorSheet = (): string => sheet("mon", SROWS, SFR, SCREEN);
 export const terminalDeskSheet = (): string =>
   sheet("term", TROWS, [[], []], { ...SCREEN, ...DESK });
+export const personSheet = (): string =>
+  sheet("person", PROWS, [[]], {
+    h: "#7a4a2b",
+    s: "#e8b48c",
+    e: "#2b2118",
+    c: "#c2558f",
+    j: "#3b4a63",
+    k: "#22262d",
+  });
+export const noteSheet = (): string =>
+  sheet("note", NROWS, [[]], { m: "#57606a", p: "#eef1f4", k: "#8b949e" });
+export const newspaperSheet = (hands: string): string =>
+  sheet("news" + hands, NEWS, [[]], {
+    m: "#aeb5be",
+    p: "#eef1f4",
+    s: "#c4cbd3",
+    h: "#22262d",
+    g: "#79869a",
+    k: "#aeb5be",
+    b: hands,
+  });

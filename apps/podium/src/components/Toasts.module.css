@@ -7,6 +7,16 @@
   gap: var(--sp-2);
   z-index: 1100;
   max-width: 380px;
+  /* Where they leave to. */
+  --away: 110%;
+}
+
+/* Above Floor mode's hint line. */
+.stack[data-left] {
+  right: auto;
+  bottom: 48px;
+  left: var(--sp-4);
+  --away: -110%;
 }
 
 .toast {
@@ -108,7 +118,7 @@
 
 @keyframes slideOut {
   to {
-    transform: translateX(110%);
+    transform: translateX(var(--away));
     opacity: 0;
   }
 }

@@ -2,13 +2,15 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { configDefaults } from "vitest/config";
+import drive from "./scripts/drive/plugin.js";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react()],
+  // `PODIUM_DRIVE=1 just dev`: an agent can work the app (scripts/drive/run.sh).
+  plugins: [react(), drive()],
 
   // Vitest: component/integration tests run in a jsdom DOM with React Testing
   // Library; the setup file registers jest-dom matchers and resets the DOM and
@@ -17,9 +19,6 @@ export default defineConfig(async () => ({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
-    // Off elsewhere; AssistantPane.test.tsx imports its stylesheet `?raw`,
-    // which `css: false` would stub to an empty string.
-    css: { include: [/AssistantPane\.module\.css/] },
     clearMocks: true,
     restoreMocks: true,
     // `exclude` replaces Vitest's defaults rather than extending them, so
@@ -86,7 +85,7 @@ export default defineConfig(async () => ({
       : undefined,
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      ignored: ["**/src-tauri/**", "**/.podium/drive/**"],
     },
   },
 }));

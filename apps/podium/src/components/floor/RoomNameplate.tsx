@@ -206,9 +206,11 @@ export function RoomNameplate({ room }: { room: RoomModel }) {
         aria-label="Project menu"
         data-fixture={`${project.id}:menu`}
         onClick={() =>
-          useFloorStore
-            .getState()
-            .openPopover({ projectId: project.id, kind: "menu", itemId: null })
+          useFloorStore.getState().openPopover({
+            projectId: project.id,
+            kind: "menu",
+            itemId: null,
+          })
         }
       >
         ⋯
