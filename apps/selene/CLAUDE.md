@@ -96,6 +96,7 @@ Windows CI tests `-p selene-core` only; the Tauri shell is just compiled and lin
 - Passwords and tokens live only in the OS keychain, wrapped in `Secret`. Never on disk, never in logs.
 - Never log SQL text, file contents or row data above `DEBUG`. IPC errors are sanitized in `src-tauri/src/error.rs`.
 - The SQL guard is enforced in the backend: a blocked query on a read-only connection never runs. CSV import is refused there too.
+- **MCP server** (`src-tauri/src/mcp/`): off by default, `127.0.0.1` only, every request needs the bearer token. Access is per connection (`ConnectionSpec.mcp`), read from the store and checked again on every call. Write queries never run on a read-only connection; without `allow_writes` anything but an `Info` guard verdict is refused. `run_query` uses its own connection, never one of a tab.
 - User values are bound parameters; spliced SQL identifiers are bracket-quoted.
 - Keep `tiberius` on `rustls`. `native-tls` fails the handshake with SQL Server's self-signed certificate on macOS.
 - Tests and fixtures use fictitious data only.

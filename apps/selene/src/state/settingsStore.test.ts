@@ -127,3 +127,32 @@ describe("settingsStore — multiTarget section", () => {
     expect(useSettingsStore.getState().multiTarget.maxParallelServers).toBe(4);
   });
 });
+
+describe("settingsStore — mcp section", () => {
+  it("defaults off and persists patches", () => {
+    expect(useSettingsStore.getState().mcp).toEqual({
+      enabled: false,
+      port: 47821,
+      maxRows: 200,
+      queryTimeoutSecs: 120,
+    });
+    useSettingsStore.getState().set("mcp", { enabled: true });
+    expect((stored().mcp as { enabled: boolean }).enabled).toBe(true);
+  });
+
+  it("keeps the current settings when a backup is imported", () => {
+    const store = useSettingsStore.getState();
+    const imported = { mcp: { enabled: true, port: 1 }, query: {} };
+    store.importSettings(imported);
+    expect(useSettingsStore.getState().mcp.enabled).toBe(false);
+    expect(stored().mcp).toEqual(useSettingsStore.getState().mcp);
+
+    store.set("mcp", { enabled: true, port: 5000 });
+    store.importSettings({ query: {} });
+    expect(useSettingsStore.getState().mcp).toMatchObject({
+      enabled: true,
+      port: 5000,
+    });
+    expect(stored().mcp).toEqual(useSettingsStore.getState().mcp);
+  });
+});

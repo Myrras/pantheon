@@ -119,6 +119,15 @@ export interface Settings {
      *  Prompts at most once per run. */
     pauseFailurePercent: number;
   };
+  /** In-app MCP server (pushed to the backend via `mcp_configure`). */
+  mcp: {
+    enabled: boolean;
+    port: number;
+    /** Max rows returned to an MCP client per query. */
+    maxRows: number;
+    /** Upper bound for one MCP query, in seconds. */
+    queryTimeoutSecs: number;
+  };
 }
 
 const DEFAULTS: Settings = {
@@ -179,6 +188,7 @@ const DEFAULTS: Settings = {
     maxParallelServers: 4,
     pauseFailurePercent: 10,
   },
+  mcp: { enabled: false, port: 47821, maxRows: 200, queryTimeoutSecs: 120 },
 };
 
 const STORAGE_KEY = "selene.settings";
@@ -232,7 +242,7 @@ interface SettingsState extends Settings {
     patch: Partial<Settings[K]>,
   ) => void;
   resetSettings: () => void;
-  /** Merge imported settings over DEFAULTS (same as initial load). */
+  /** Merge imported settings over DEFAULTS; the MCP settings stay as they are. */
   importSettings: (raw: unknown) => void;
 }
 
@@ -258,6 +268,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           import: merged.import,
           backup: merged.backup,
           multiTarget: merged.multiTarget,
+          mcp: merged.mcp,
         }),
       );
       if (section === "appearance") {
@@ -271,7 +282,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       set({ ...structuredClone(DEFAULTS) });
     },
     importSettings: (raw: unknown) => {
-      const merged = deepMerge(DEFAULTS, raw);
+      // A backup file must not switch the MCP server on, off or to other limits.
+      const merged = { ...deepMerge(DEFAULTS, raw), mcp: get().mcp };
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
@@ -286,6 +298,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           import: merged.import,
           backup: merged.backup,
           multiTarget: merged.multiTarget,
+          mcp: merged.mcp,
         }),
       );
       applyReduceMotion(merged.appearance.reduceMotion);
